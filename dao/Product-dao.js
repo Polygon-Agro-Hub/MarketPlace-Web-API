@@ -1145,24 +1145,47 @@ exports.updateUserStatusDao = (userId) => {
   });
 };
 
-exports.getSuggestedItemsDao = (userId) => {
+// Map each UI tab to the category values stored in the database (case-insensitive)
+const CATEGORY_MAP = {
+  "Vegetables & Mushrooms": ["vegetables", "vegetable", "mushrooms", "mushroom"],
+  "Fruits": ["fruit", "fruits"],
+  "Cereals & Legumes": ["cereals", "cereal", "grain", "grains", "legumes", "legume", "pulses"],
+  "Spices": ["spice", "spices"],
+};
+
+exports.getSuggestedItemsDao = (userId, { category, search } = {}) => {
   return new Promise((resolve, reject) => {
-    const query = `
+    let query = `
       SELECT 
         mi.id,
         mi.displayName,
-        pc.image
+        pc.image,
+        cg.category
       FROM 
         marketplaceitems mi
       JOIN 
         plant_care.cropvariety pc ON mi.varietyId = pc.id
+      LEFT JOIN 
+        plant_care.cropgroup cg ON pc.cropGroupId = cg.id
       WHERE 
         mi.category = 'Retail'
-      ORDER BY
-        mi.displayName ASC
     `;
+    const params = [];
 
-    collectionofficer.query(query, (err, results) => {
+    if (category && category !== "All Produce") {
+      const values = CATEGORY_MAP[category] || [category.toLowerCase()];
+      query += ` AND LOWER(cg.category) IN (?)`;
+      params.push(values);
+    }
+
+    if (search && search.trim()) {
+      query += ` AND mi.displayName LIKE ?`;
+      params.push(`%${search.trim()}%`);
+    }
+
+    query += ` ORDER BY mi.displayName ASC`;
+
+    collectionofficer.query(query, params, (err, results) => {
       if (err) {
         return reject(err);
       }

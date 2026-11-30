@@ -1099,24 +1099,20 @@ exports.updateUserStatus = async (req, res) => {
 exports.getSuggestedItems = async (req, res) => {
   try {
     const { userId } = req.user;
+    const { category, search } = req.query; // NEW
 
-    // Log userId for debugging
     console.log('Fetching suggestions for userId:', userId);
 
-    // Check if the user is a first time user
-    const suggestions = await ProductDao.getSuggestedItemsDao(userId);
+    const suggestions = await ProductDao.getSuggestedItemsDao(userId, {
+      category,
+      search,
+    }); // CHANGED
 
-    if (!suggestions || suggestions.length === 0) {
-      return res.status(404).json({
-        status: false,
-        message: "No suggestions found for this user"
-      });
-    }
-
+    // CHANGED: an empty filter result isn't an error
     res.status(200).json({
       status: true,
       message: "Suggested items fetched successfully",
-      items: suggestions
+      items: suggestions || [],
     });
 
   } catch (error) {
