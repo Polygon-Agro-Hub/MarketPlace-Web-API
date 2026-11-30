@@ -167,6 +167,42 @@ exports.signupUser = (user, hashedPassword, nextId) => {
   });
 };
 
+exports.updatePasswordByUserId = (userId, newPassword) => {
+  return new Promise((resolve, reject) => {
+    collectionofficer.query(
+      "SELECT password FROM marketplaceusers WHERE id = ? AND COALESCE(isActive, 1) = 1",
+      [userId],
+      async (err, results) => {
+        try {
+          if (err) return reject(err);
+          if (!results || results.length === 0)
+            return resolve({ status: false, message: "User not found" });
+
+          const current = results[0].password;
+          if (current && (await bcrypt.compare(newPassword, current))) {
+            return resolve({
+              status: false,
+              message: "New password cannot be the same as current password",
+            });
+          }
+
+          const hashed = await bcrypt.hash(newPassword, 10);
+          collectionofficer.query(
+            "UPDATE marketplaceusers SET password = ? WHERE id = ?",
+            [hashed, userId],
+            (err2) =>
+              err2
+                ? reject(err2)
+                : resolve({ status: true, message: "Password reset successfully" }),
+          );
+        } catch (e) {
+          reject(e);
+        }
+      },
+    );
+  });
+};
+
 exports.getUserByEmail = (email) => {
   console.log("Checking for user with email:", email);
   return new Promise((resolve, reject) => {
