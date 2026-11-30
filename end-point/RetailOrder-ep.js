@@ -762,7 +762,7 @@ exports.confirmOrderConfirmation = async (req, res) => {
         returnUrl: successUrl,
         successUrl,
         cancelUrl,
-        saveCard: req.body?.saveCard === true,
+        saveCard: Boolean(userProfile.email),
       });
       console.log("[Order Confirmation] Payment session created:", {
         processOrderId,
