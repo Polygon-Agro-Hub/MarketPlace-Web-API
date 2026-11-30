@@ -1017,12 +1017,13 @@ exports.bulkRemoveCartProductsDao = (cartId, productIds) => {
   });
 };
 
-exports.getSuggestedItemsForNewUserDao = (userId) => {
+exports.getSuggestedItemsForNewUserDao = (userId, categories = []) => {
   return new Promise((resolve, reject) => {
-    const query = `
+    let query = `
       SELECT 
         mi.displayName,
-        pc.image
+        pc.image,
+        cg.category
       FROM 
         marketplaceusers mu
       JOIN 
@@ -1031,16 +1032,25 @@ exports.getSuggestedItemsForNewUserDao = (userId) => {
       JOIN 
         plant_care.cropvariety pc 
       ON mi.varietyId = pc.id
+      LEFT JOIN 
+        plant_care.cropgroup cg
+      ON pc.cropGroupId = cg.id
       WHERE 
         mu.id = ? 
         AND mu.firstTimeUser = 0
-        AND mu.buyerType = 'retail'
+        AND mu.buyerType = 'Retail'
         AND mi.category = 'Retail'
-      ORDER BY 
-        mi.displayName ASC
     `;
+    const params = [userId];
 
-    collectionofficer.query(query, [userId], (err, results) => {
+    if (categories.length > 0) {
+      query += ` AND cg.category IN (?)`;
+      params.push(categories); // the mysql driver expands the array into a list
+    }
+
+    query += ` ORDER BY mi.displayName ASC`;
+
+    collectionofficer.query(query, params, (err, results) => {
       if (err) {
         return reject(err);
       }
