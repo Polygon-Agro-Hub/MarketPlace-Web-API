@@ -6,6 +6,10 @@ const DAY_CODE_TO_INDEX = { Su: 0, Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6 };
 // Seasonal (One Time) packages: last schedulable date = expiry date - 2 days
 const SEASONAL_END_BUFFER_DAYS = 2;
 
+// TEMPORARY: Management can only deliver orders from 12 Dec 2026.
+// This is a BLOCKING date only. It does not change the ESPD (earliestDate).
+const TEMP_MIN_DELIVERY_DATE = "2026-12-12";
+
 const getColomboNow = () => {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: TIME_ZONE,
@@ -44,7 +48,7 @@ const isWholesaleBuyer = (buyerType) =>
 const getGapDays = (isAfterCutoff, buyerType, hasPackages = true) => {
   if (isWholesaleBuyer(buyerType)) return isAfterCutoff ? 2 : 1;
 
-  // NEW: non-wholesale buyer with no package in the cart
+  // Non-wholesale buyer with no package in the cart
   if (!hasPackages) return isAfterCutoff ? 2 : 1;
 
   return isAfterCutoff ? 3 : 2;
@@ -54,15 +58,9 @@ const getGapDays = (isAfterCutoff, buyerType, hasPackages = true) => {
  * Single source of truth for the schedulable window.
  * Used by BOTH getCheckoutScheduleInfo and createOrder.
  *
- * packages  = ProductDao.getCheckoutPackagesDao(userId) rows
- *             ({ packageId, packageType, startDate, endDate, ... }),
- *             i.e. 'One Time' AND 'Recurring' packages.
- * buyerType = marketplaceusers.buyerType ('Retail' | 'Wholesale' | ...)
- *
- * Rules:
- *  - Lower bound: today + gap + 1 (package startDate is NOT considered)
- *  - Upper bound: min(endDate - gap) across 'One Time' packages only
- *    (Recurring packages have no endDate)
+ * earliestDate    = ESPD, gap-based only (saved as earliestPossibleDate)
+ * minDeliveryDate = earliest SELECTABLE date = max(ESPD, TEMP_MIN_DELIVERY_DATE)
+ * latestDate      = min(endDate - 2 days) across 'One Time' packages
  *
  * `now` is injectable for testing.
  */
@@ -71,9 +69,14 @@ function getScheduleWindow(packages = [], buyerType = "Retail", now = getColombo
   const hasPackages = packages.length > 0;
   const gapDays = getGapDays(isAfterCutoff, buyerType, hasPackages);
 
-  // Lower bound: gap rule only (package startDate is NOT considered)
+  // ESPD: pure gap-based, unchanged
   const gapEarliest = addDays(now.dateStr, gapDays + 1);
   const earliestDate = gapEarliest;
+
+  // TEMPORARY: deliveries are blocked before the management's start date.
+  // 'YYYY-MM-DD' strings compare correctly with plain < / >
+  const isTempMinApplied = gapEarliest < TEMP_MIN_DELIVERY_DATE;
+  const minDeliveryDate = isTempMinApplied ? TEMP_MIN_DELIVERY_DATE : gapEarliest;
 
   const oneTimeWithEnd = packages
     .filter((p) => p.packageType === "One Time" && p.endDate)
@@ -81,7 +84,6 @@ function getScheduleWindow(packages = [], buyerType = "Retail", now = getColombo
       ...p,
       lastDeliveryDate: addDays(p.endDate, -SEASONAL_END_BUFFER_DAYS),
     }));
-
 
   const endLimitingPackage = oneTimeWithEnd.length
     ? oneTimeWithEnd.reduce((a, b) => (b.lastDeliveryDate < a.lastDeliveryDate ? b : a))
@@ -96,12 +98,14 @@ function getScheduleWindow(packages = [], buyerType = "Retail", now = getColombo
     hasPackages,
     gapDays,
     gapEarliest,
-    earliestDate,                        // identical to gapEarliest
+    earliestDate,                        // ESPD (gap-based)
+    minDeliveryDate,                     // earliest selectable delivery date
+    isTempMinApplied,
     latestDate,
     startLimitingPackage: null,          // kept so existing callers don't break
     endLimitingPackage,
     limitingPackage: endLimitingPackage, // backward-compat name
-    isSchedulable: !latestDate || earliestDate <= latestDate,
+    isSchedulable: !latestDate || minDeliveryDate <= latestDate,
   };
 }
 
@@ -116,7 +120,7 @@ function generateScheduleDates({
   validPeriod = null,  // weeks, e.g. "04"
   window,              // from getScheduleWindow()
 }) {
-  const { today, earliestDate, latestDate, gapDays, isSchedulable } = window;
+  const { today, minDeliveryDate, latestDate, gapDays, isSchedulable } = window;
 
   if (!isSchedulable) {
     throw new Error(
@@ -129,9 +133,9 @@ function generateScheduleDates({
     if (!deliveryDate || !/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) {
       throw new Error("A valid delivery date (YYYY-MM-DD) is required");
     }
-    if (deliveryDate < earliestDate) {
+    if (deliveryDate < minDeliveryDate) {
       throw new Error(
-        `Delivery date must be ${earliestDate} or later (${gapDays}-day gap and package start dates apply)`
+        `Delivery date must be ${minDeliveryDate} or later (${gapDays}-day gap and delivery start date apply)`
       );
     }
     if (latestDate && deliveryDate > latestDate) {
@@ -178,7 +182,7 @@ function generateScheduleDates({
   const todayIdx = dayOfWeek(today);
   const firstOccurrences = dayIndexes.map((idx) => {
     let first = addDays(today, (idx - todayIdx + 7) % 7);
-    while (first < earliestDate) first = addDays(first, 7);
+    while (first < minDeliveryDate) first = addDays(first, 7);
     return first;
   });
   const start = firstOccurrences.sort()[0];
@@ -213,4 +217,5 @@ module.exports = {
   addDays,
   isWholesaleBuyer,
   getGapDays,
+  TEMP_MIN_DELIVERY_DATE,
 };

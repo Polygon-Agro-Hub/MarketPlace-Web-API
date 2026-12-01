@@ -1284,7 +1284,7 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
   try {
     const { userId, buyerType } = req.user;
 
-    // 1. Get the cart id (was missing -> ReferenceError)
+    // 1. Get the cart id
     const userCart = await ProductDao.getUserCartIdDao(userId);
     const cartId = userCart.length > 0 ? userCart[0].id : null;
 
@@ -1292,24 +1292,25 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
     const checkoutPkgs = await ProductDao.getCheckoutPackagesDao(userId);
     const win = getScheduleWindow(checkoutPkgs, buyerType);
 
-    // 3. Pull the values off `win` (these were undefined variables)
+    // 3. Pull the values off `win`
     const {
       gapDays,
-      earliestDate,
+      earliestDate,        // ESPD (gap-based)
+      minDeliveryDate,     // blocking date: earliest selectable
       latestDate,
       isAfterCutoff,
+      isTempMinApplied,
       startLimitingPackage: startLimit,
       endLimitingPackage: endLimit,
       gapEarliest,
     } = win;
 
-    // Fallback in case getScheduleWindow doesn't return it
     const isSchedulable =
-      win.isSchedulable ?? (!latestDate || earliestDate <= latestDate);
+      win.isSchedulable ?? (!latestDate || minDeliveryDate <= latestDate);
 
-    // 4. Cart packages and the user's phone
+    // 4. Cart packages (schedule range starts at the selectable date) and phone
     const packages = cartId
-      ? await ProductDao.getCartPackagesDao(cartId, earliestDate)
+      ? await ProductDao.getCartPackagesDao(cartId, minDeliveryDate)
       : [];
     const userPhone = await ProductDao.getUserPhoneDao(userId);
 
@@ -1317,22 +1318,27 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
     const hasRecurringPackages = packages.some((p) => p.packageType === "Recurring");
     const startPushedEarliest = !!startLimit && startLimit.startDate > gapEarliest;
 
-    // Last date an order can be scheduled = endDate - gapDays (same as latestDate)
+    // Last date an order can be scheduled = endDate - 2 days (same as latestDate)
     const lastOrderDate = latestDate;
 
     let note = `A ${gapDays}-day gap is required.`;
+
+    // TEMPORARY: explain why the selectable date is pushed out
+    if (isTempMinApplied) {
+      note += ` Deliveries will begin from ${formatDayMonthLong(minDeliveryDate)}.`;
+    }
     if (startPushedEarliest) {
-      note += ` Packages starting on the ${formatDayMonthLong(startLimit.startDate)} can be ordered from the ${formatShortOrdinal(earliestDate)}.`;
+      note += ` Packages starting on the ${formatDayMonthLong(startLimit.startDate)} can be ordered from the ${formatShortOrdinal(minDeliveryDate)}.`;
     }
     if (endLimit && isSchedulable) {
-      note += ` Packages expiring on the ${formatDayMonthLong(endLimit.endDate)} can be ordered between the ${formatShortOrdinal(earliestDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
+      note += ` Packages expiring on the ${formatDayMonthLong(endLimit.endDate)} can be ordered between the ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
     }
 
     let rangeText;
     if (!latestDate) {
-      rangeText = `Scheduling available from ${formatShort(earliestDate)} onward.`;
+      rangeText = `Scheduling available from ${formatShort(minDeliveryDate)} onward.`;
     } else if (isSchedulable) {
-      rangeText = `Available schedule dates: ${formatShortOrdinal(earliestDate)} - ${formatDayMonthLong(lastOrderDate)}`;
+      rangeText = `Available schedule dates: ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}`;
     } else {
       rangeText = `No delivery dates are available. A package in your cart expires too soon (last possible date was ${formatShort(latestDate)}).`;
     }
@@ -1346,9 +1352,11 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
         hasRecurringPackages,
         isAfterCutoff,
         gapDays,
-        earliestDate,
+        earliestDate,        // ESPD
+        minDeliveryDate,     // earliest selectable date
         latestDate,
         isSchedulable,
+        isTempMinApplied,
         limitingPackageId: endLimit ? endLimit.packageId : null,
         startLimitingPackageId: startLimit ? startLimit.packageId : null,
         note,
