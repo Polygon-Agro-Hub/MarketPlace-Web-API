@@ -829,6 +829,7 @@ exports.createOrder = (req, res) => {
               couponCode: String(couponCode).trim(),
               userId,
               deliveryMethod,
+              hasPackages,   // needed for "Package Only" coupons
             }).then((info) => {
               couponInfo = info;
               console.log('Coupon verified and reserved:', couponInfo);

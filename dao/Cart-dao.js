@@ -580,7 +580,7 @@ const getUserCouponUsage = async (queryable, couponId, userId) => {
 // Shared rule check. With lock = true the coupon row is locked (SELECT ... FOR UPDATE)
 // until the surrounding transaction ends, so two orders using the same coupon
 // are checked one after the other and can't both take the last slot.
-const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, lock }) => {
+const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, hasPackages, lock }) => {
   const rows = await runQuery(
     queryable,
     `SELECT * FROM coupon WHERE code = ? LIMIT 1 ${lock ? "FOR UPDATE" : ""}`,
@@ -619,6 +619,15 @@ const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, l
     );
   }
 
+  // "Applicable To" = Package Only: the order must contain at least one package.
+  // ("Entire Value", or NULL on older coupons, has no extra requirement.)
+  if (coupon.applicatedTo === "Package Only" && !hasPackages) {
+    throw new CouponError(
+      "Valid only for orders containing at least one package.",
+      "COUPON_PACKAGE_ONLY"
+    );
+  }
+
   const userUsed = await getUserCouponUsage(queryable, coupon.id, userId);
 
   if (coupon.category === "Promos") {
@@ -639,11 +648,12 @@ const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, l
 
 // Read-only pre-check (no lock, no changes). Used BEFORE sending a customer to
 // the payment gateway so most failures are caught before any money moves.
-exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod }) => {
+exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod, hasPackages }) => {
   const coupon = await evaluateCoupon(collectionofficer, {
     couponCode,
     userId,
     deliveryMethod,
+    hasPackages,
     lock: false,
   });
   return { couponId: coupon.id, category: coupon.category, type: normalizeCouponType(coupon.type) };
@@ -656,11 +666,12 @@ exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod }) =
 //        usedCount = usedCount + 1  WHERE usedCount < allowCount
 //     allowCount is never touched. 0 affected rows => limit reached.
 //  If the transaction rolls back later, the increment rolls back with it.
-exports.reserveCouponWithTransaction = async (connection, { couponCode, userId, deliveryMethod }) => {
+exports.reserveCouponWithTransaction = async (connection, { couponCode, userId, deliveryMethod, hasPackages }) => {
   const coupon = await evaluateCoupon(connection, {
     couponCode,
     userId,
     deliveryMethod,
+    hasPackages,
     lock: true,
   });
 
@@ -685,6 +696,11 @@ exports.reserveCouponWithTransaction = async (connection, { couponCode, userId, 
   };
 };
 
+
+// ============================================================================
+// B) createProcessOrderWithTransaction  (full function, replaces the old one)
+//    Change: `couponId` is destructured, added to the INSERT and the values.
+// ============================================================================
 
 exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
   return new Promise((resolve, reject) => {

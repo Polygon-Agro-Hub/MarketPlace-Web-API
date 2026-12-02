@@ -413,6 +413,7 @@ exports.initiatePayment = async (req, res) => {
           couponCode: String(couponCode).trim(),
           userId,
           deliveryMethod,
+          hasPackages: cartItems.some((item) => item.itemType === "package"),
         });
       } catch (couponErr) {
         if (couponErr.isCouponError) {
