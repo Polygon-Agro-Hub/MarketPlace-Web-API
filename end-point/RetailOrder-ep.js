@@ -366,12 +366,12 @@ exports.checkCouponAvalability = async (req, res) => {
     const { userId } = req.user;
     const { coupon, deliveryMethod } = await ValidateSchema.couponValidationSchema.validateAsync(req.body);
 
-    console.log('coupon detailsss', req.body);
+    console.log('coupon details', req.body);
 
     const currentDate = new Date();
     let discount = 0;
 
-    // Existing formatter (used for discount): 0 to 2 decimals
+    // Formatter for discount: 0 to 2 decimals
     const formatPrice = (price) => {
       return parseFloat(price).toLocaleString('en-US', {
         minimumFractionDigits: 0,
@@ -379,7 +379,7 @@ exports.checkCouponAvalability = async (req, res) => {
       });
     };
 
-    // NEW: always 2 decimals, e.g. 3,000.00 (used for priceLimit)
+    // Always 2 decimals, e.g. 3,000.00 (used for priceLimit)
     const formatPriceLimit = (price) => {
       return parseFloat(price).toLocaleString('en-US', {
         minimumFractionDigits: 2,
@@ -390,7 +390,6 @@ exports.checkCouponAvalability = async (req, res) => {
     const couponData = await RetailOrderDao.getCouponDetailsDao(coupon);
     console.log("Coupon data:", couponData);
 
-    // Null check moved BEFORE accessing couponData properties
     if (!couponData) {
       return res.status(404).json({
         status: false,
@@ -438,6 +437,38 @@ exports.checkCouponAvalability = async (req, res) => {
         discount
       });
     }
+
+    // ---------- Promo / Voucher usage rules ----------
+    const usage = await RetailOrderDao.getCouponUsageDao(couponData.id, userId);
+
+    if (couponData.category === 'Promos') {
+      // Rule 1: same user (email) cannot use the same promo more than once
+      if (usage.userUsed > 0) {
+        return res.status(400).json({
+          status: false,
+          message: "You have already used this promo coupon.",
+          discount
+        });
+      }
+       } else if (couponData.category === 'Vouchers') {
+      // Rule 2b: maximum redemption limit (uses the coupon table's own counters)
+      if (Number(couponData.usedCount) >= Number(couponData.allowCount)) {
+        return res.status(400).json({
+          status: false,
+          message: "The coupon has already reached its maximum number of uses.",
+          discount
+        });
+      }
+      // Rule 2a: each user can redeem a voucher only once
+      if (usage.userUsed > 0) {
+        return res.status(400).json({
+          status: false,
+          message: "You have already redeemed this voucher.",
+          discount
+        });
+      }
+    }
+    // -------------------------------------------------
 
     const cartPackage = await athDao.getCartPackageInfoDao(userId);
     const items = await athDao.getCartAdditionalInfoDao(userId);

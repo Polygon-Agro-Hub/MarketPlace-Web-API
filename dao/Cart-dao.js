@@ -533,10 +533,162 @@ exports.saveOrderPackageWithTransaction = (connection, processOrderId, packageDa
   });
 };
 
+const MAX_USES_MESSAGE = "The coupon has already reached its maximum number of uses.";
+
+// Thrown for any "this coupon can't be used" case so controllers can answer
+// with a clean 400 instead of a generic 500.
+class CouponError extends Error {
+  constructor(message, code = "COUPON_UNAVAILABLE") {
+    super(message);
+    this.name = "CouponError";
+    this.code = code;
+    this.isCouponError = true;
+  }
+}
+exports.CouponError = CouponError;
+
+const runQuery = (queryable, sql, params = []) =>
+  new Promise((resolve, reject) => {
+    queryable.query(sql, params, (err, rows) => (err ? reject(err) : resolve(rows)));
+  });
+
+// processorders.couponType is ENUM('Free Delivery','Percentage','Fixed Amount'),
+// so the misspelled "Free Delivary" must be normalised before it is stored.
+const normalizeCouponType = (type) => (type === "Free Delivary" ? "Free Delivery" : type);
+
+// How many times this user (same id OR same email) already used this coupon
+const getUserCouponUsage = async (queryable, couponId, userId) => {
+  const rows = await runQuery(
+    queryable,
+    `
+    SELECT COUNT(*) AS userUsed
+    FROM processorders po
+    JOIN orders o ON o.id = po.orderId
+    JOIN marketplaceusers u ON u.id = o.userId
+    WHERE po.couponId = ?
+      AND (
+        u.id = ?
+        OR (u.email IS NOT NULL
+            AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
+      )
+    `,
+    [couponId, userId, userId]
+  );
+  return Number(rows[0]?.userUsed) || 0;
+};
+
+// Shared rule check. With lock = true the coupon row is locked (SELECT ... FOR UPDATE)
+// until the surrounding transaction ends, so two orders using the same coupon
+// are checked one after the other and can't both take the last slot.
+const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, lock }) => {
+  const rows = await runQuery(
+    queryable,
+    `SELECT * FROM coupon WHERE code = ? LIMIT 1 ${lock ? "FOR UPDATE" : ""}`,
+    [couponCode]
+  );
+  const coupon = rows[0];
+
+  if (!coupon) {
+    throw new CouponError("Coupon not found.", "COUPON_NOT_FOUND");
+  }
+  if (coupon.status === "Disabled") {
+    throw new CouponError("Coupon doesn't available now.", "COUPON_DISABLED");
+  }
+
+  const isFreeDelivery = coupon.type === "Free Delivery" || coupon.type === "Free Delivary";
+  if (isFreeDelivery && String(deliveryMethod || "").toLowerCase() === "pickup") {
+    throw new CouponError(
+      "Delivery-free coupons cannot be applied to In-store Pickup orders.",
+      "COUPON_NOT_FOR_PICKUP"
+    );
+  }
+
+  const now = new Date();
+  const startDate = new Date(coupon.startDate);
+  const endDate = new Date(coupon.endDate);
+  if (now < startDate) {
+    throw new CouponError(
+      `This coupon will be valid from ${startDate.toLocaleDateString()}`,
+      "COUPON_NOT_STARTED"
+    );
+  }
+  if (now > endDate) {
+    throw new CouponError(
+      `This coupon has expired on ${endDate.toLocaleDateString()}`,
+      "COUPON_EXPIRED"
+    );
+  }
+
+  const userUsed = await getUserCouponUsage(queryable, coupon.id, userId);
+
+  if (coupon.category === "Promos") {
+    if (userUsed > 0) {
+      throw new CouponError("You have already used this promo coupon.", "PROMO_ALREADY_USED");
+    }
+  } else if (coupon.category === "Vouchers") {
+    if ((Number(coupon.usedCount) || 0) >= (Number(coupon.allowCount) || 0)) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
+    if (userUsed > 0) {
+      throw new CouponError("You have already redeemed this voucher.", "VOUCHER_ALREADY_USED");
+    }
+  }
+
+  return coupon;
+};
+
+// Read-only pre-check (no lock, no changes). Used BEFORE sending a customer to
+// the payment gateway so most failures are caught before any money moves.
+exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod }) => {
+  const coupon = await evaluateCoupon(collectionofficer, {
+    couponCode,
+    userId,
+    deliveryMethod,
+    lock: false,
+  });
+  return { couponId: coupon.id, category: coupon.category, type: normalizeCouponType(coupon.type) };
+};
+
+// Order-time check + claim, INSIDE the order transaction.
+//  1. Locks the coupon row and re-runs every rule against the live data
+//     (this is what catches "count was fine at verify time, exceeded now").
+//  2. For vouchers, claims one slot with a guarded UPDATE:
+//        usedCount = usedCount + 1  WHERE usedCount < allowCount
+//     allowCount is never touched. 0 affected rows => limit reached.
+//  If the transaction rolls back later, the increment rolls back with it.
+exports.reserveCouponWithTransaction = async (connection, { couponCode, userId, deliveryMethod }) => {
+  const coupon = await evaluateCoupon(connection, {
+    couponCode,
+    userId,
+    deliveryMethod,
+    lock: true,
+  });
+
+  if (coupon.category === "Vouchers") {
+    const result = await runQuery(
+      connection,
+      `UPDATE coupon
+         SET usedCount = COALESCE(usedCount, 0) + 1
+       WHERE id = ?
+         AND COALESCE(usedCount, 0) < COALESCE(allowCount, 0)`,
+      [coupon.id]
+    );
+    if (result.affectedRows === 0) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
+  }
+
+  return {
+    couponId: coupon.id,
+    category: coupon.category,
+    type: normalizeCouponType(coupon.type),
+  };
+};
+
+
 exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
   return new Promise((resolve, reject) => {
 
-    
     const {
       orderId,
       transactionId,
@@ -548,8 +700,9 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
       status,
       reportStatus,
       sheduleDate,
-      isConfirmed,             // NEW: 1 when this order's date is the earliest possible date
+      isConfirmed,             // 1 when this order's date is the earliest possible date
       isCoupon,
+      couponId,                // NEW: coupon.id (null when no coupon / non-paying recurring row)
       couponValue,
       couponType,
       total,
@@ -647,8 +800,8 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
                 orderId, invNo, transactionId, paymentMethod, 
                 isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
                 isConfirmed,
-                isCoupon, couponType, couponValue, total, fullTotal, discount, deliveryCharge
-              ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+              ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
 
             const values = [
@@ -663,10 +816,11 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
               reportStatus || null,
               qrCodeUrl,
               sheduleDate || null,
-              isConfirmed ? 1 : 0,   // NEW
-              isCoupon,
-              couponType,
-              couponValue,
+              isConfirmed ? 1 : 0,
+              isCoupon ? 1 : 0,
+              couponId || null,        // NEW
+              couponType || null,
+              couponValue || 0,
               total,
               fullTotal,
               discount,
@@ -688,7 +842,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
                   insertId: insertResults.insertId,
                   invNo: invNo,
                   qrCodeUrl: qrCodeUrl,
-                  isConfirmed: isConfirmed ? 1 : 0   // NEW: handy for the response
+                  isConfirmed: isConfirmed ? 1 : 0
                 });
               }
             });
