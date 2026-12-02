@@ -536,6 +536,7 @@ exports.createOrder = (req, res) => {
       phoneCode2, phone2, scheduleType, deliveryDate, timeSlot, fullName,
       centerId, couponValue = 0, isCoupon = false, geoLatitude = null,
       geoLongitude = null, companycenterId,
+      couponCode = null,          // NEW: needed to look the coupon up on the server
       couponType = null,
       saveAs = null,
       selectedDays = null,
@@ -543,7 +544,7 @@ exports.createOrder = (req, res) => {
       sheduleDate = null,
     } = checkoutDetails;
 
-    console.log('Coupon details extracted:', { couponValue, isCoupon });
+    console.log('Coupon details extracted:', { couponValue, isCoupon, couponCode });
     console.log('Geolocation details extracted:', { geoLatitude, geoLongitude });
     console.log('SaveAs extracted:', saveAs);
     console.log('Recurring schedule extracted:', { selectedDays, validPeriod, sheduleDate });
@@ -552,6 +553,11 @@ exports.createOrder = (req, res) => {
       return fail(400, {
         error: "Missing required checkout details: deliveryMethod, title, phone1, or fullName"
       });
+    }
+
+    // NEW: a coupon can't be applied without its code
+    if (isCoupon && !String(couponCode || '').trim()) {
+      return fail(400, { error: "Coupon code is required when a coupon is applied" });
     }
 
     if (deliveryMethod === 'home') {
@@ -684,6 +690,7 @@ exports.createOrder = (req, res) => {
     let hasPackages = false;        // set once the cart items are loaded in the transaction
     let creditDeductionResult = { deducted: 0, newBalance: null };
     let creditLimitBonusResult = { applied: false };
+    let couponInfo = null;          // NEW: set once the coupon has been verified + claimed in the transaction
 
     // A process order is confirmed only when its date IS the earliest possible date AND
     //   - the order is immediate-finalize (isFinalizeImdt = 1), OR
@@ -808,6 +815,31 @@ exports.createOrder = (req, res) => {
               console.log('Order address created with ID:', addressId);
             }
 
+            // ------------------------------------------------------------
+            // NEW: verify + claim the coupon INSIDE the transaction.
+            // The coupon row is locked and every rule is re-checked against the
+            // live data, so a coupon that was fine at "Apply" time but is used up
+            // (or already used by this user) by now is rejected here.
+            // Vouchers also get usedCount + 1 (guarded by usedCount < allowCount).
+            // A throw rolls everything back, including the increment.
+            // ------------------------------------------------------------
+            if (!isCoupon) return null;
+
+            return CartDao.reserveCouponWithTransaction(connection, {
+              couponCode: String(couponCode).trim(),
+              userId,
+              deliveryMethod,
+              hasPackages,   // needed for "Package Only" coupons
+            }).then((info) => {
+              couponInfo = info;
+              console.log('Coupon verified and reserved:', couponInfo);
+            });
+          })
+          .then((sentinelOrVoid) => {
+            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) {
+              return ITEMS_UNAVAILABLE_SENTINEL;
+            }
+
             // ONE processorders row per generated schedule date,
             // sequentially inside the same transaction.
             const baseProcessOrderData = {
@@ -820,9 +852,10 @@ exports.createOrder = (req, res) => {
               isDeferredCardPayment,
               status: 'Ordered',
               isPaid: 0,
-              isCoupon: isCoupon ? 1 : 0,
-              couponValue: parseFloat(couponValue) || 0,
-              couponType: isCoupon ? couponType : null,
+              // Coupon fields come from the verified coupon, not from the client
+              isCoupon: couponInfo ? 1 : 0,
+              couponType: couponInfo ? couponInfo.type : null,
+              couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
               total: parseFloat(grandTotal) + parseFloat(discountAmount) || 0,
               fullTotal: parseFloat(grandTotal) || 0,
               discount: parseFloat(discountAmount) || 0,
@@ -840,6 +873,8 @@ exports.createOrder = (req, res) => {
                   ...baseProcessOrderData,
                   // Later recurring orders carry no payment and amount 0
                   ...(isPayingOrder ? {} : { amount: 0, creditPaid: 0, moneyPaid: 0 }),
+                  // The coupon is redeemed once, on the paying (first) order only
+                  couponId: isPayingOrder && couponInfo ? couponInfo.couponId : null,
                   isPayingOrder,
                   isConfirmed,
                   sheduleDate: dateIso, // "YYYY-MM-DD", no timezone shifting
@@ -849,7 +884,7 @@ exports.createOrder = (req, res) => {
                   .then((po) => {
                     processOrderResults.push(po);
                     console.log(
-                      `Process order created for ${dateIso} (paying: ${isPayingOrder}, confirmed: ${isConfirmed}) — insertId: ${po.insertId}, invNo: ${po.invNo}`
+                      `Process order created for ${dateIso} (paying: ${isPayingOrder}, confirmed: ${isConfirmed}, couponId: ${processOrderData.couponId}) — insertId: ${po.insertId}, invNo: ${po.invNo}`
                     );
                   });
               });
@@ -940,7 +975,8 @@ exports.createOrder = (req, res) => {
                     creditPaid: recordedCreditPaid,
                     newCreditBalance: creditDeductionResult.newBalance,
                     creditLimitBonusApplied: creditLimitBonusResult.applied,
-                    creditLimitBonusTier: creditLimitBonusResult.tier
+                    creditLimitBonusTier: creditLimitBonusResult.tier,
+                    couponId: couponInfo ? couponInfo.couponId : null
                   });
 
                   res.status(201).json({
@@ -983,7 +1019,15 @@ exports.createOrder = (req, res) => {
               console.log('Transaction rolled back due to error');
               releaseConnection(connection);
 
-              if (error.message === "Cart not found or doesn't belong to user") {
+              if (error.isCouponError) {
+                // NEW: coupon not usable at order time (used up, already used, expired...)
+                res.status(400).json({
+                  status: false,
+                  code: "COUPON_UNAVAILABLE",
+                  error: error.message,
+                  message: error.message,
+                });
+              } else if (error.message === "Cart not found or doesn't belong to user") {
                 res.status(404).json({ error: error.message });
               } else if (error.message === "Cart is empty. Cannot create order.") {
                 res.status(400).json({ error: error.message });

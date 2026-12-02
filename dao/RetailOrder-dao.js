@@ -1210,12 +1210,12 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         //   - processorders.deliveryCharge
         const serviceFee = isDashUser
           ? Math.max(
-              parseFloat(invoice.fullTotal || 0) -
-                additionalItemsPriceSum -
-                parseFloat(familyPackTotal) -
-                parseFloat(invoice.processDeliveryCharge || 0),
-              0
-            ).toFixed(2)
+            parseFloat(invoice.fullTotal || 0) -
+            additionalItemsPriceSum -
+            parseFloat(familyPackTotal) -
+            parseFloat(invoice.processDeliveryCharge || 0),
+            0
+          ).toFixed(2)
           : '0.00';
 
         const orderDiscount = parseFloat(invoice.orderDiscount || 0).toFixed(2);
@@ -1426,6 +1426,41 @@ const getCouponDetailsDao = async (coupon) => {
       }
       resolve(results[0] || null);
     });
+  });
+};
+
+const getCouponUsageDao = (couponId, userId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT
+        -- total redemptions of this coupon (all users)
+        (SELECT COUNT(*)
+           FROM processorders po
+          WHERE po.couponId = ?) AS totalUsed,
+
+        -- redemptions by this user (matched by userId OR same email)
+        (SELECT COUNT(*)
+           FROM processorders po
+           JOIN orders o ON o.id = po.orderId
+           JOIN marketplaceusers u ON u.id = o.userId
+          WHERE po.couponId = ?
+            AND (
+              u.id = ?
+              OR (u.email IS NOT NULL
+                  AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
+            )) AS userUsed
+    `;
+    collectionofficer.query(
+      sql,
+      [couponId, couponId, userId, userId],
+      (err, results) => {
+        if (err) return reject(new Error("Database error: " + err.message));
+        resolve({
+          totalUsed: Number(results[0]?.totalUsed) || 0,
+          userUsed: Number(results[0]?.userUsed) || 0,
+        });
+      }
+    );
   });
 };
 
@@ -1808,7 +1843,7 @@ const getPendingConfirmationOrderDao = async (
       POPUP_IS_CONFIRMED_VALUE,
       userId,
       sheduleDateAlacarte,
-      sheduleDatePackage,  
+      sheduleDatePackage,
     ]
   );
 
@@ -2185,5 +2220,6 @@ module.exports = {
   cancelOrderConfirmationDao,
   saveUpdatedOrderPrices,
   getOrderComplaintDao,
-  getComplaintImagesDao
+  getComplaintImagesDao,
+  getCouponUsageDao
 };
