@@ -1413,20 +1413,15 @@ const formatBillingInfo = (billingInfo) => {
 };
 
 const getCouponDetailsDao = async (coupon) => {
-  return new Promise((resolve, reject) => {
-    const sql = `
-      SELECT *
-      FROM coupon
-      WHERE code LIKE ?
-    `;
-
-    collectionofficer.query(sql, [coupon], (err, results) => {
-      if (err) {
-        return reject(new Error("Database error: " + err.message));
-      }
-      resolve(results[0] || null);
-    });
-  });
+  const code = String(coupon || "").trim().toUpperCase();
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT *,
+          DATE_FORMAT(startDate, '%Y-%m-%d') AS startDay,
+          DATE_FORMAT(endDate,   '%Y-%m-%d') AS endDay
+     FROM coupon WHERE code = ? LIMIT 1`,
+    [String(coupon || "").trim().toUpperCase()]
+  );
+  return rows[0] || null;
 };
 
 const getCouponUsageDao = (couponId, userId) => {
