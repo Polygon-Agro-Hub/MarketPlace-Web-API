@@ -366,12 +366,12 @@ exports.checkCouponAvalability = async (req, res) => {
     const { userId } = req.user;
     const { coupon, deliveryMethod } = await ValidateSchema.couponValidationSchema.validateAsync(req.body);
 
-    console.log('coupon detailsss', req.body);
+    console.log('coupon details', req.body);
 
     const currentDate = new Date();
     let discount = 0;
 
-    // Existing formatter (used for discount): 0 to 2 decimals
+    // Formatter for discount: 0 to 2 decimals
     const formatPrice = (price) => {
       return parseFloat(price).toLocaleString('en-US', {
         minimumFractionDigits: 0,
@@ -379,7 +379,7 @@ exports.checkCouponAvalability = async (req, res) => {
       });
     };
 
-    // NEW: always 2 decimals, e.g. 3,000.00 (used for priceLimit)
+    // Always 2 decimals, e.g. 3,000.00 (used for priceLimit)
     const formatPriceLimit = (price) => {
       return parseFloat(price).toLocaleString('en-US', {
         minimumFractionDigits: 2,
@@ -390,7 +390,6 @@ exports.checkCouponAvalability = async (req, res) => {
     const couponData = await RetailOrderDao.getCouponDetailsDao(coupon);
     console.log("Coupon data:", couponData);
 
-    // Null check moved BEFORE accessing couponData properties
     if (!couponData) {
       return res.status(404).json({
         status: false,
@@ -441,11 +440,61 @@ exports.checkCouponAvalability = async (req, res) => {
 
     const cartPackage = await athDao.getCartPackageInfoDao(userId);
     const items = await athDao.getCartAdditionalInfoDao(userId);
-    const cartObj = {
-      price: parseFloat(cartPackage.price) + parseFloat(items.price),
-      count: parseFloat(cartPackage.count) + parseFloat(items.count)
-    };
-    console.log(cartObj);
+
+    const packagePrice = parseFloat(cartPackage.price) || 0;
+    const packageCount = Number(cartPackage.count) || 0;   // count is null when the cart has no packages
+    const itemsPrice = parseFloat(items.price) || 0;
+    const cartTotal = packagePrice + itemsPrice;
+    console.log({ packagePrice, packageCount, itemsPrice, cartTotal });
+
+    // ---------- "Applicable To" rule ----------
+    // Package Only  -> needs at least one package; discount is worked out on the package total only
+    // Entire Value  -> discount is worked out on the whole order (also used when the column is NULL)
+    const isPackageOnly = couponData.applicatedTo === 'Package Only';
+
+    if (isPackageOnly && packageCount <= 0) {
+      return res.status(400).json({
+        status: false,
+        message: "Valid only for orders containing at least one package.",
+        discount
+      });
+    }
+
+    const applicableAmount = isPackageOnly ? packagePrice : cartTotal;
+    // ------------------------------------------
+
+    // ---------- Promo / Voucher usage rules ----------
+    const usage = await RetailOrderDao.getCouponUsageDao(couponData.id, userId);
+
+    if (couponData.category === 'Promos') {
+      // Rule 1: same user (email) cannot use the same promo more than once
+      if (usage.userUsed > 0) {
+        return res.status(400).json({
+          status: false,
+          message: "You have already used this promo coupon.",
+          discount
+        });
+      }
+    } else if (couponData.category === 'Vouchers') {
+      // Rule 4: maximum redemption limit (coupon table's own counters)
+      if ((Number(couponData.usedCount) || 0) >= (Number(couponData.allowCount) || 0)) {
+        return res.status(400).json({
+          status: false,
+          message: "The coupon has already reached its maximum number of uses.",
+          discount
+        });
+      }
+      // Rule 4: each user can redeem a voucher only once
+      if (usage.userUsed > 0) {
+        return res.status(400).json({
+          status: false,
+          message: "You have already redeemed this voucher.",
+          discount
+        });
+      }
+    }
+    // -------------------------------------------------
+
 
     const minPurchaseError = () =>
       res.status(400).json({
@@ -454,42 +503,30 @@ exports.checkCouponAvalability = async (req, res) => {
         discount
       });
 
-    if (couponData.type === 'Percentage') {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = (cartObj.price * couponData.percentage / 100);
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = (cartObj.price * couponData.percentage / 100);
-      }
-    } else if (couponData.type === 'Fixed Amount') {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = couponData.fixDiscount;
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = couponData.fixDiscount;
-      }
-    } else if (isFreeDeliveryCoupon) {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = 0; // delivery charge is removed on the frontend
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = 0; // delivery charge is removed on the frontend
-      }
-    } else {
+    const isPercentage = couponData.type === 'Percentage';
+    const isFixedAmount = couponData.type === 'Fixed Amount';
+
+    if (!isPercentage && !isFixedAmount && !isFreeDeliveryCoupon) {
       return res.status(400).json({
         status: false,
         message: "Invalid coupon type.",
         discount
       });
+    }
+
+    // Minimum purchase check, measured on the WHOLE cart (packages + products),
+    // even for Package Only coupons. Only the discount itself is limited to the package amount.
+    if (couponData.checkLimit === 1 && cartTotal < Number(couponData.priceLimit)) {
+      return minPurchaseError();
+    }
+
+    if (isPercentage) {
+      discount = applicableAmount * couponData.percentage / 100;
+    } else if (isFixedAmount) {
+      // e.g. 6,000 of packages with a 500 OFF voucher -> discount 500 -> 5,500
+      discount = Math.min(Number(couponData.fixDiscount) || 0, applicableAmount);
+    } else {
+      discount = 0; // Free Delivery: delivery charge is removed on the frontend
     }
 
     res.status(200).json({
@@ -506,7 +543,6 @@ exports.checkCouponAvalability = async (req, res) => {
     });
   }
 };
-
 exports.getSavedAddresses = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -762,7 +798,7 @@ exports.confirmOrderConfirmation = async (req, res) => {
         returnUrl: successUrl,
         successUrl,
         cancelUrl,
-        saveCard: req.body?.saveCard === true,
+        saveCard: Boolean(userProfile.email),
       });
       console.log("[Order Confirmation] Payment session created:", {
         processOrderId,

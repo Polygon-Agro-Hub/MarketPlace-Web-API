@@ -1268,7 +1268,8 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
     // 3. Pull the values off `win`
     const {
       gapDays,
-      earliestDate,
+      earliestDate,        // ESPD (gap-based)
+      minDeliveryDate,     // blocking date: earliest selectable
       latestDate,
       isAfterCutoff,
       isTempMinApplied,
@@ -1278,11 +1279,11 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
     } = win;
 
     const isSchedulable =
-      win.isSchedulable ?? (!latestDate || earliestDate <= latestDate);
+      win.isSchedulable ?? (!latestDate || minDeliveryDate <= latestDate);
 
-    // 4. Cart packages and the user's phone
+    // 4. Cart packages (schedule range starts at the selectable date) and phone
     const packages = cartId
-      ? await ProductDao.getCartPackagesDao(cartId, earliestDate)
+      ? await ProductDao.getCartPackagesDao(cartId, minDeliveryDate)
       : [];
     const userPhone = await ProductDao.getUserPhoneDao(userId);
 
@@ -1295,23 +1296,22 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
 
     let note = `A ${gapDays}-day gap is required.`;
 
-    // TEMPORARY: explain why the earliest date is pushed out
+    // TEMPORARY: explain why the selectable date is pushed out
     if (isTempMinApplied) {
-      note += ` Deliveries will begin from ${formatDayMonthLong(earliestDate)}.`;
+      note += ` Deliveries will begin from ${formatDayMonthLong(minDeliveryDate)}.`;
     }
-
     if (startPushedEarliest) {
-      note += ` Packages starting on the ${formatDayMonthLong(startLimit.startDate)} can be ordered from the ${formatShortOrdinal(earliestDate)}.`;
+      note += ` Packages starting on the ${formatDayMonthLong(startLimit.startDate)} can be ordered from the ${formatShortOrdinal(minDeliveryDate)}.`;
     }
     if (endLimit && isSchedulable) {
-      note += ` Packages expiring on the ${formatDayMonthLong(endLimit.endDate)} can be ordered between the ${formatShortOrdinal(earliestDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
+      note += ` Packages expiring on the ${formatDayMonthLong(endLimit.endDate)} can be ordered between the ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
     }
 
     let rangeText;
     if (!latestDate) {
-      rangeText = `Scheduling available from ${formatShort(earliestDate)} onward.`;
+      rangeText = `Scheduling available from ${formatShort(minDeliveryDate)} onward.`;
     } else if (isSchedulable) {
-      rangeText = `Available schedule dates: ${formatShortOrdinal(earliestDate)} - ${formatDayMonthLong(lastOrderDate)}`;
+      rangeText = `Available schedule dates: ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}`;
     } else {
       rangeText = `No delivery dates are available. A package in your cart expires too soon (last possible date was ${formatShort(latestDate)}).`;
     }
@@ -1325,7 +1325,8 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
         hasRecurringPackages,
         isAfterCutoff,
         gapDays,
-        earliestDate,
+        earliestDate,        // ESPD
+        minDeliveryDate,     // earliest selectable date
         latestDate,
         isSchedulable,
         isTempMinApplied,
