@@ -803,7 +803,7 @@ exports.editUserProfileDao = (id, user, buyerType) => {
       // Update for retail users (basic fields only)
       sql = `
         UPDATE marketplaceusers 
-        SET title = ?, firstName = ?, lastName = ?, email = ?, phoneCode = ?, phoneNumber = ?, image = ?
+        SET title = ?, firstName = ?, lastName = ?, email = ?, phoneCode = ?, phoneNumber = ?, image = ?, nic = ?
         WHERE id = ?`;
 
       params = [
@@ -814,6 +814,7 @@ exports.editUserProfileDao = (id, user, buyerType) => {
         user.phoneCode,
         user.phoneNumber,
         user.image,
+        user.nic,
         id,
       ];
     }
