@@ -1545,6 +1545,7 @@ exports.editUserProfile = async (req, res) => {
       companyName,
       companyPhoneCode,
       companyPhone,
+      nic,
     } = validatedData;
 
     const existingUser = await athDao.getUserById(userId);
@@ -1552,6 +1553,30 @@ exports.editUserProfile = async (req, res) => {
       return res
         .status(404)
         .json({ status: false, message: "User not found." });
+    }
+
+    let newNic = existingUser.nic;
+    if (existingUser.buyerType !== "Wholesale" && nic && nic !== existingUser.nic) {
+      const isPassport = existingUser.docType === "PASS";
+      const isValidNic = isPassport
+        ? /^[A-Z0-9]{6,12}$/.test(nic)
+        : /^(\d{9}V|\d{12})$/.test(nic);
+      if (!isValidNic) {
+        return res.status(400).json({
+          status: false,
+          message: isPassport
+            ? "Passport ID must be 6-12 letters/numbers."
+            : "NIC must be either 9 digits followed by V, or exactly 12 digits.",
+        });
+      }
+
+      const nicOwner = await athDao.getUserByNic(nic);
+      if (nicOwner && nicOwner.id !== userId) {
+        return res
+          .status(400)
+          .json({ status: false, message: "NIC already exists." });
+      }
+      newNic = nic;
     }
 
     // Check email uniqueness
@@ -1649,6 +1674,7 @@ exports.editUserProfile = async (req, res) => {
       phoneCode,
       phoneNumber,
       image: profilePictureUrl,
+      nic: newNic,
     };
 
     // Add company details if user is wholesale
@@ -2252,8 +2278,8 @@ exports.sendOTPEmail = async (req, res) => {
                         <!-- ── OTP box ── -->
                         <table width="100%" cellpadding="0" cellspacing="0" style="margin: 4px 0 24px;">
                           <tr>
-                            <td align="center" style="background-color: #EFE4FF;
-                                          border-radius: 6px; padding: 10px 0;
+                            <td align="center" style="background-color: #FFE4DC;
+                                          border-radius: 10px; padding: 10px 0;
                                           font-size: 20px; font-weight: 700;
                                           letter-spacing: 6px; color: #02072C;">
                                 ${otp}
@@ -2372,8 +2398,8 @@ exports.sendOTPEmail = async (req, res) => {
                         <!-- OTP box -->
                         <table width="100%" cellpadding="0" cellspacing="0" style="margin: 6px 0 14px;">
                           <tr>
-                            <td align="center" style="background-color: #EFE4FF;
-                                          border-radius: 6px; padding: 12px 0;
+                            <td align="center" style="background-color: #FFE4DC;
+                                          border-radius: 10px; padding: 12px 0;
                                           font-size: 16px; font-weight: 700;
                                           letter-spacing: 1px; color: #02072C;">
                               ${otp}
