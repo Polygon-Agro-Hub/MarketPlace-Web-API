@@ -861,83 +861,48 @@ exports.createOrder = (req, res) => {
             const needsDeliveryRestore =
               isRecurring && couponIsFreeDelivery && deliveryMethod === 'home';
 
-            return (needsDeliveryRestore
-              ? getCityDeliveryCharge(connection, cityName)
-              : Promise.resolve(0)
-            ).then((restoredDeliveryCharge) => {
+            return CartDao.buildRecurringRowAmounts(connection, {
+              grandTotal, discountAmount, deliveryCharge,
+              couponInfo, couponValue, deliveryMethod, cityName, isRecurring,
+            }).then(({ first, later }) => {
 
-              // ONE processorders row per generated schedule date,
-              // sequentially inside the same transaction.
               const baseProcessOrderData = {
                 orderId,
                 paymentMethod,
-                // Card chosen, date ≠ earliest possible date -> nothing is charged now, amount is 0
                 amount: isDeferredCardPayment ? 0 : parseFloat(grandTotal),
                 creditPaid: recordedCreditPaid,
                 moneyPaid: recordedMoneyPaid,
                 isDeferredCardPayment,
                 status: 'Ordered',
                 isPaid: 0,
-                // Coupon fields come from the verified coupon, not from the client
                 isCoupon: couponInfo ? 1 : 0,
                 couponType: couponInfo ? couponInfo.type : null,
                 couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
-                total: parseFloat(grandTotal) + parseFloat(discountAmount) || 0,
-                fullTotal: parseFloat(grandTotal) || 0,
-                discount: parseFloat(discountAmount) || 0,
-                deliveryCharge: parseFloat(deliveryCharge) || 0,
+                ...first,            // total, fullTotal, discount, deliveryCharge
               };
 
               return scheduleDates.reduce((chain, dateIso, index) => {
                 return chain.then(() => {
-                  // One Time: the only order pays. Recurring: only the first pays now.
                   const isPayingOrder = !isRecurring || index === 0;
-
                   const isConfirmed = computeIsConfirmed(dateIso);
 
                   const processOrderData = {
                     ...baseProcessOrderData,
-                    // Later recurring orders carry no payment, amount 0 and NO coupon:
-                    // the coupon is valid for the first order only
                     ...(isPayingOrder
                       ? {}
                       : {
-                          amount: 0,
-                          creditPaid: 0,
-                          moneyPaid: 0,
-                          isCoupon: 0,
-                          couponType: null,
-                          couponValue: 0,
-                          // FIX: undo the coupon's effect on the stored totals
-                          total:
-                            (parseFloat(grandTotal) + parseFloat(discountAmount) || 0) +
-                            (needsDeliveryRestore ? restoredDeliveryCharge : 0),
-                          fullTotal:
-                            (parseFloat(grandTotal) || 0) +
-                            couponDiscountAmt +
-                            (needsDeliveryRestore ? restoredDeliveryCharge : 0),
-                          discount: Math.max(
-                            (parseFloat(discountAmount) || 0) - couponDiscountAmt,
-                            0
-                          ),
-                          deliveryCharge: needsDeliveryRestore
-                            ? restoredDeliveryCharge
-                            : parseFloat(deliveryCharge) || 0,
-                        }),
-                    // The coupon is redeemed once, on the paying (first) order only
+                        amount: 0, creditPaid: 0, moneyPaid: 0,
+                        isCoupon: 0, couponType: null, couponValue: 0,
+                        ...later,  // total, fullTotal, discount, deliveryCharge
+                      }),
                     couponId: isPayingOrder && couponInfo ? couponInfo.couponId : null,
                     isPayingOrder,
                     isConfirmed,
-                    sheduleDate: dateIso, // "YYYY-MM-DD", no timezone shifting
+                    sheduleDate: dateIso,
                   };
 
                   return CartDao.createProcessOrderWithTransaction(connection, processOrderData)
-                    .then((po) => {
-                      processOrderResults.push(po);
-                      console.log(
-                        `Process order created for ${dateIso} (paying: ${isPayingOrder}, confirmed: ${isConfirmed}, couponId: ${processOrderData.couponId}) — insertId: ${po.insertId}, invNo: ${po.invNo}`
-                      );
-                    });
+                    .then((po) => { processOrderResults.push(po); });
                 });
               }, Promise.resolve());
             });
