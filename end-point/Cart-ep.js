@@ -536,7 +536,7 @@ exports.createOrder = (req, res) => {
       phoneCode2, phone2, scheduleType, deliveryDate, timeSlot, fullName,
       centerId, couponValue = 0, isCoupon = false, geoLatitude = null,
       geoLongitude = null, companycenterId,
-      couponCode = null,          // NEW: needed to look the coupon up on the server
+      couponCode = null,          // needed to look the coupon up on the server
       couponType = null,
       saveAs = null,
       selectedDays = null,
@@ -555,7 +555,7 @@ exports.createOrder = (req, res) => {
       });
     }
 
-    // NEW: a coupon can't be applied without its code
+    // A coupon can't be applied without its code
     if (isCoupon && !String(couponCode || '').trim()) {
       return fail(400, { error: "Coupon code is required when a coupon is applied" });
     }
@@ -690,7 +690,7 @@ exports.createOrder = (req, res) => {
     let hasPackages = false;        // set once the cart items are loaded in the transaction
     let creditDeductionResult = { deducted: 0, newBalance: null };
     let creditLimitBonusResult = { applied: false };
-    let couponInfo = null;          // NEW: set once the coupon has been verified + claimed in the transaction
+    let couponInfo = null;          // set once the coupon has been verified + claimed in the transaction
 
     // A process order is confirmed only when its date IS the earliest possible date AND
     //   - the order is immediate-finalize (isFinalizeImdt = 1), OR
@@ -816,7 +816,7 @@ exports.createOrder = (req, res) => {
             }
 
             // ------------------------------------------------------------
-            // NEW: verify + claim the coupon INSIDE the transaction.
+            // Verify + claim the coupon INSIDE the transaction.
             // The coupon row is locked and every rule is re-checked against the
             // live data, so a coupon that was fine at "Apply" time but is used up
             // (or already used by this user) by now is rejected here.
@@ -825,12 +825,15 @@ exports.createOrder = (req, res) => {
             // ------------------------------------------------------------
             if (!isCoupon) return null;
 
-            return CartDao.reserveCouponWithTransaction(connection, {
-              couponCode: String(couponCode).trim(),
-              userId,
-              deliveryMethod,
-              hasPackages,   // needed for "Package Only" coupons
-            }).then((info) => {
+            return CartDao.getCartCouponTotalsDao(cartId).then((cartTotals) =>
+              CartDao.reserveCouponWithTransaction(connection, {
+                couponCode: String(couponCode).trim(),
+                userId,
+                deliveryMethod,
+                hasPackages,   // needed for "Package Only" coupons
+                cartTotals,    // needed for the Fixed Amount vs order total rule
+              })
+            ).then((info) => {
               couponInfo = info;
               console.log('Coupon verified and reserved:', couponInfo);
             });
@@ -840,55 +843,69 @@ exports.createOrder = (req, res) => {
               return ITEMS_UNAVAILABLE_SENTINEL;
             }
 
-            // ONE processorders row per generated schedule date,
-            // sequentially inside the same transaction.
-            const baseProcessOrderData = {
-              orderId,
-              paymentMethod,
-              // Card chosen, date ≠ earliest possible date -> nothing is charged now, amount is 0
-              amount: isDeferredCardPayment ? 0 : parseFloat(grandTotal),
-              creditPaid: recordedCreditPaid,
-              moneyPaid: recordedMoneyPaid,
-              isDeferredCardPayment,
-              status: 'Ordered',
-              isPaid: 0,
-              // Coupon fields come from the verified coupon, not from the client
-              isCoupon: couponInfo ? 1 : 0,
-              couponType: couponInfo ? couponInfo.type : null,
-              couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
-              total: parseFloat(grandTotal) + parseFloat(discountAmount) || 0,
-              fullTotal: parseFloat(grandTotal) || 0,
-              discount: parseFloat(discountAmount) || 0,
-              deliveryCharge: parseFloat(deliveryCharge) || 0,
-            };
+            // ------------------------------------------------------------
+            // FIX: the coupon applies to the FIRST (paying) order only.
+            // Later recurring rows must not carry its effect in total /
+            // fullTotal / discount / deliveryCharge.
+            //   - amount coupons (Percentage / Fixed Amount): add the coupon
+            //     value back to fullTotal and take it out of discount.
+            //   - Free Delivery: the client sent deliveryCharge = 0, so look up
+            //     the real charge and put it back on fullTotal + total.
+            // NOTE: assumes `discountAmount` from the client INCLUDES the coupon
+            // discount. Check one recurring order in the DB to confirm.
+            // ------------------------------------------------------------
+            const couponIsFreeDelivery = !!couponInfo && couponInfo.type === 'Free Delivery';
+            const couponDiscountAmt =
+              couponInfo && !couponIsFreeDelivery ? (parseFloat(couponValue) || 0) : 0;
 
-            return scheduleDates.reduce((chain, dateIso, index) => {
-              return chain.then(() => {
-                // One Time: the only order pays. Recurring: only the first pays now.
-                const isPayingOrder = !isRecurring || index === 0;
+            const needsDeliveryRestore =
+              isRecurring && couponIsFreeDelivery && deliveryMethod === 'home';
 
-                const isConfirmed = computeIsConfirmed(dateIso);
+            return CartDao.buildRecurringRowAmounts(connection, {
+              grandTotal, discountAmount, deliveryCharge,
+              couponInfo, couponValue, deliveryMethod, cityName, isRecurring,
+            }).then(({ first, later }) => {
 
-                const processOrderData = {
-                  ...baseProcessOrderData,
-                  // Later recurring orders carry no payment and amount 0
-                  ...(isPayingOrder ? {} : { amount: 0, creditPaid: 0, moneyPaid: 0 }),
-                  // The coupon is redeemed once, on the paying (first) order only
-                  couponId: isPayingOrder && couponInfo ? couponInfo.couponId : null,
-                  isPayingOrder,
-                  isConfirmed,
-                  sheduleDate: dateIso, // "YYYY-MM-DD", no timezone shifting
-                };
+              const baseProcessOrderData = {
+                orderId,
+                paymentMethod,
+                amount: isDeferredCardPayment ? 0 : parseFloat(grandTotal),
+                creditPaid: recordedCreditPaid,
+                moneyPaid: recordedMoneyPaid,
+                isDeferredCardPayment,
+                status: 'Ordered',
+                isPaid: 0,
+                isCoupon: couponInfo ? 1 : 0,
+                couponType: couponInfo ? couponInfo.type : null,
+                couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
+                ...first,            // total, fullTotal, discount, deliveryCharge
+              };
 
-                return CartDao.createProcessOrderWithTransaction(connection, processOrderData)
-                  .then((po) => {
-                    processOrderResults.push(po);
-                    console.log(
-                      `Process order created for ${dateIso} (paying: ${isPayingOrder}, confirmed: ${isConfirmed}, couponId: ${processOrderData.couponId}) — insertId: ${po.insertId}, invNo: ${po.invNo}`
-                    );
-                  });
-              });
-            }, Promise.resolve());
+              return scheduleDates.reduce((chain, dateIso, index) => {
+                return chain.then(() => {
+                  const isPayingOrder = !isRecurring || index === 0;
+                  const isConfirmed = computeIsConfirmed(dateIso);
+
+                  const processOrderData = {
+                    ...baseProcessOrderData,
+                    ...(isPayingOrder
+                      ? {}
+                      : {
+                        amount: 0, creditPaid: 0, moneyPaid: 0,
+                        isCoupon: 0, couponType: null, couponValue: 0,
+                        ...later,  // total, fullTotal, discount, deliveryCharge
+                      }),
+                    couponId: isPayingOrder && couponInfo ? couponInfo.couponId : null,
+                    isPayingOrder,
+                    isConfirmed,
+                    sheduleDate: dateIso,
+                  };
+
+                  return CartDao.createProcessOrderWithTransaction(connection, processOrderData)
+                    .then((po) => { processOrderResults.push(po); });
+                });
+              }, Promise.resolve());
+            });
           })
           .then((sentinelOrVoid) => {
             if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) {
@@ -1020,10 +1037,10 @@ exports.createOrder = (req, res) => {
               releaseConnection(connection);
 
               if (error.isCouponError) {
-                // NEW: coupon not usable at order time (used up, already used, expired...)
+                // coupon not usable at order time (used up, already used, expired...)
                 res.status(400).json({
                   status: false,
-                  code: "COUPON_UNAVAILABLE",
+                  code: error.code || "COUPON_UNAVAILABLE",
                   error: error.message,
                   message: error.message,
                 });

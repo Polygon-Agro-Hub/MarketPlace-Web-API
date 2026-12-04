@@ -414,12 +414,14 @@ exports.initiatePayment = async (req, res) => {
           userId,
           deliveryMethod,
           hasPackages: cartItems.some((item) => item.itemType === "package"),
+          // live cart amounts, for the Fixed Amount vs order total rule
+          cartTotals: await CartDao.getCartCouponTotalsDao(cartId),
         });
       } catch (couponErr) {
         if (couponErr.isCouponError) {
           return res.status(400).json({
             status: false,
-            code: "COUPON_UNAVAILABLE",
+            code: couponErr.code || "COUPON_UNAVAILABLE",
             message: couponErr.message,
           });
         }

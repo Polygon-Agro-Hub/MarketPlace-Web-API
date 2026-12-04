@@ -6,6 +6,8 @@ const {
 
 const QRCode = require('qrcode');
 const uploadFileToS3 = require('../middlewares/s3upload');
+const { getLocalDateString, formatDay } = require("../utils/coupon-date");
+const BUSINESS_TZ = "Asia/Colombo";
 
 exports.getTrueCart = (userId) => {
   return new Promise((resolve, reject) => {
@@ -136,6 +138,54 @@ exports.validateCart = (cartId, userId) => {
       }
     });
   });
+};
+
+const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+// Real delivery charge for a city (same fallback as the retail DAO)
+exports.getCityDeliveryCharge = async (queryable, city) => {
+  try {
+    const rows = await runQuery(
+      queryable,
+      `SELECT charge FROM deliverycharge WHERE LOWER(city) = LOWER(?) LIMIT 1`,
+      [String(city || "").trim()]
+    );
+    return rows.length ? parseFloat(rows[0].charge) || 50 : 50;
+  } catch {
+    return 50;
+  }
+};
+
+// Amounts for the paying (first) order and for every later recurring order.
+exports.buildRecurringRowAmounts = async (queryable, {
+  grandTotal, discountAmount, deliveryCharge,
+  couponInfo, couponValue, deliveryMethod, cityName, isRecurring,
+}) => {
+  const gt = parseFloat(grandTotal) || 0;
+  const disc = parseFloat(discountAmount) || 0;   // à la carte discount only
+  const dc = parseFloat(deliveryCharge) || 0;
+
+  const isFree = !!couponInfo && couponInfo.type === "Free Delivery";
+  const couponAmt = couponInfo && !isFree ? (parseFloat(couponValue) || 0) : 0;
+  const restored =
+    isRecurring && isFree && deliveryMethod === "home"
+      ? await exports.getCityDeliveryCharge(queryable, cityName)
+      : 0;
+
+  return {
+    first: {
+      total: r2(gt + disc),
+      fullTotal: r2(gt),
+      discount: r2(disc),
+      deliveryCharge: r2(dc),
+    },
+    later: {
+      total: r2(gt + disc + couponAmt + restored),
+      fullTotal: r2(gt + couponAmt + restored),
+      discount: r2(disc),
+      deliveryCharge: r2(restored > 0 ? restored : dc),
+    },
+  };
 };
 
 exports.createOrderWithTransaction = (connection, orderData) => {
@@ -533,6 +583,22 @@ exports.saveOrderPackageWithTransaction = (connection, processOrderId, packageDa
   });
 };
 
+// ============================================================================
+// CART DAO CHANGES
+//
+//  A) Paste the COUPON HELPERS block near the top of the cart DAO file,
+//     right after the `require(...)` lines (it uses `collectionofficer`).
+//  B) Replace your existing `exports.createProcessOrderWithTransaction`
+//     with the version at the bottom (adds `couponId`).
+//
+// Every other function in the file stays as it is.
+// ============================================================================
+
+
+// ============================================================================
+// A) COUPON HELPERS
+// ============================================================================
+
 const MAX_USES_MESSAGE = "The coupon has already reached its maximum number of uses.";
 
 // Thrown for any "this coupon can't be used" case so controllers can answer
@@ -577,22 +643,67 @@ const getUserCouponUsage = async (queryable, couponId, userId) => {
   return Number(rows[0]?.userUsed) || 0;
 };
 
+// Cart amounts for the Fixed Amount check, worked out from the live cart in the DB
+// (same math as getCartPackageInfoDao / getCartAdditionalInfoDao):
+//   packageTotal = packages only, cartTotal = packages + additional items.
+exports.getCartCouponTotalsDao = async (cartId) => {
+  const [pkgRows, itemRows] = await Promise.all([
+    runQuery(
+      collectionofficer,
+      `SELECT COALESCE(SUM((MP.productPrice + MP.packingFee + MP.serviceFee) * CP.qty), 0) AS price
+         FROM cartpackage CP
+         JOIN marketplacepackages MP ON MP.id = CP.packageId
+        WHERE CP.cartId = ?`,
+      [cartId]
+    ),
+    runQuery(
+      collectionofficer,
+      `SELECT COALESCE(SUM(
+                CASE WHEN AI.unit = 'g'
+                     THEN MPI.discountedPrice * (AI.qty / 1000)
+                     ELSE MPI.discountedPrice * AI.qty END
+              ), 0) AS price
+         FROM cartadditionalitems AI
+         JOIN marketplaceitems MPI ON MPI.id = AI.productId
+        WHERE AI.cartId = ?`,
+      [cartId]
+    ),
+  ]);
+  const packageTotal = Number(pkgRows[0]?.price) || 0;
+  const itemsTotal = Number(itemRows[0]?.price) || 0;
+  return { packageTotal, itemsTotal, cartTotal: packageTotal + itemsTotal };
+};
+
 // Shared rule check. With lock = true the coupon row is locked (SELECT ... FOR UPDATE)
 // until the surrounding transaction ends, so two orders using the same coupon
 // are checked one after the other and can't both take the last slot.
-const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, hasPackages, lock }) => {
+const evaluateCoupon = async (
+  queryable,
+  { couponCode, userId, deliveryMethod, hasPackages, cartTotals, lock }
+) => {
+  // Codes are uppercase only. Normalising here covers every caller, even if the
+  // request skipped the frontend / Joi conversion. (The column's collation is
+  // case-insensitive, so older lowercase codes in the table still match.)
+  const normalizedCode = String(couponCode || "").trim().toUpperCase();
+
   const rows = await runQuery(
     queryable,
-    `SELECT * FROM coupon WHERE code = ? LIMIT 1 ${lock ? "FOR UPDATE" : ""}`,
-    [couponCode]
+    `SELECT *,
+          DATE_FORMAT(startDate, '%Y-%m-%d') AS startDay,
+          DATE_FORMAT(endDate,   '%Y-%m-%d') AS endDay
+     FROM coupon WHERE code = ? LIMIT 1 ${lock ? "FOR UPDATE" : ""}`,
+    [normalizedCode]
   );
   const coupon = rows[0];
 
   if (!coupon) {
     throw new CouponError("Coupon not found.", "COUPON_NOT_FOUND");
   }
+
+  const COUPON_UNAVAILABLE_MESSAGE = "This coupon isn't available right now.";
+
   if (coupon.status === "Disabled") {
-    throw new CouponError("Coupon doesn't available now.", "COUPON_DISABLED");
+    throw new CouponError(COUPON_UNAVAILABLE_MESSAGE, "COUPON_DISABLED");
   }
 
   const isFreeDelivery = coupon.type === "Free Delivery" || coupon.type === "Free Delivary";
@@ -603,18 +714,17 @@ const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, h
     );
   }
 
-  const now = new Date();
-  const startDate = new Date(coupon.startDate);
-  const endDate = new Date(coupon.endDate);
-  if (now < startDate) {
+  // Date checks: day strings compared in the business timezone
+  const today = getLocalDateString(BUSINESS_TZ);
+  if (coupon.startDay && today < coupon.startDay) {
     throw new CouponError(
-      `This coupon will be valid from ${startDate.toLocaleDateString()}`,
+      `This coupon will be valid from ${formatDay(coupon.startDay)}`,
       "COUPON_NOT_STARTED"
     );
   }
-  if (now > endDate) {
+  if (coupon.endDay && today > coupon.endDay) {
     throw new CouponError(
-      `This coupon has expired on ${endDate.toLocaleDateString()}`,
+      `This coupon has expired on ${formatDay(coupon.endDay)}`,
       "COUPON_EXPIRED"
     );
   }
@@ -643,17 +753,53 @@ const evaluateCoupon = async (queryable, { couponCode, userId, deliveryMethod, h
     }
   }
 
+  // Minimum purchase, measured on the WHOLE cart (packages + products),
+  // even for Package Only coupons. Only checked when the caller passes the live cart totals.
+  const priceLimit = Number(coupon.priceLimit);
+  if (
+    cartTotals &&
+    Number(coupon.checkLimit) === 1 &&
+    Number.isFinite(priceLimit) &&
+    cartTotals.cartTotal < priceLimit
+  ) {
+    const limit = priceLimit.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    throw new CouponError(
+      `This coupon is valid for minimum purchase of Rs. ${limit}`,
+      "COUPON_MIN_PURCHASE"
+    );
+  }
+
+  // Fixed Amount (Promos and Vouchers): the coupon value must be smaller than the amount
+  // it comes off (package total for Package Only, the whole cart otherwise).
+  // Only checked when the caller passes the live cart totals.
+  if (cartTotals && coupon.type === "Fixed Amount") {
+    const isPackageOnly = coupon.applicatedTo === "Package Only";
+    const base = isPackageOnly ? cartTotals.packageTotal : cartTotals.cartTotal;
+    if ((Number(coupon.fixDiscount) || 0) >= base) {
+      throw new CouponError(
+        isPackageOnly
+          ? "Package total must be greater than the voucher value."
+          : "Order total must be greater than the Promo Coupon or Voucher value.",
+        isPackageOnly ? "PACKAGE_TOTAL_TOO_LOW" : "COUPON_EXCEEDS_TOTAL"
+      );
+    }
+  }
+
   return coupon;
 };
 
 // Read-only pre-check (no lock, no changes). Used BEFORE sending a customer to
 // the payment gateway so most failures are caught before any money moves.
-exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod, hasPackages }) => {
+exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod, hasPackages, cartTotals }) => {
   const coupon = await evaluateCoupon(collectionofficer, {
     couponCode,
     userId,
     deliveryMethod,
     hasPackages,
+    cartTotals,
     lock: false,
   });
   return { couponId: coupon.id, category: coupon.category, type: normalizeCouponType(coupon.type) };
@@ -666,12 +812,16 @@ exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod, has
 //        usedCount = usedCount + 1  WHERE usedCount < allowCount
 //     allowCount is never touched. 0 affected rows => limit reached.
 //  If the transaction rolls back later, the increment rolls back with it.
-exports.reserveCouponWithTransaction = async (connection, { couponCode, userId, deliveryMethod, hasPackages }) => {
+exports.reserveCouponWithTransaction = async (
+  connection,
+  { couponCode, userId, deliveryMethod, hasPackages, cartTotals }
+) => {
   const coupon = await evaluateCoupon(connection, {
     couponCode,
     userId,
     deliveryMethod,
     hasPackages,
+    cartTotals,
     lock: true,
   });
 
