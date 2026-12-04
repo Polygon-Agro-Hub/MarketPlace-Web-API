@@ -1,6 +1,6 @@
 const CUTOFF_HOUR = 18; // 6 PM
 const TIME_ZONE = "Asia/Colombo";
-const MAX_RECURRING_WEEKS = 4;
+const MAX_RECURRING_WEEKS = 12;
 
 const DAY_CODE_TO_INDEX = { Su: 0, Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6 };
 // Seasonal (One Time) packages: last schedulable date = expiry date - 2 days

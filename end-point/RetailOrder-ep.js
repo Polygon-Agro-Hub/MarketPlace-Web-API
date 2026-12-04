@@ -3,6 +3,7 @@ const athDao = require("../dao/Auth-dao");
 const ValidateSchema = require("../validations/order-validation");
 const paymentGatewayFactory = require("../services/payment/payment.factory");
 const PGdao = require("../dao/Paymentgateway-dao");
+const { getLocalDateString, formatDay } = require("../utils/coupon-date");
 
 exports.getRetailCart = async (req, res) => {
   const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
@@ -29,11 +30,11 @@ exports.getRetailOrderHistory = async (req, res) => {
   try {
     const { userId } = req.user;
     const filter = req.query.filter || 'this-week';
-    const page   = parseInt(req.query.page  || '1',  10);
-    const limit  = parseInt(req.query.limit || '10', 10);
+    const page = parseInt(req.query.page || '1', 10);
+    const limit = parseInt(req.query.limit || '10', 10);
 
     // Basic guards
-    if (isNaN(page)  || page  < 1) return res.status(400).json({ status: false, message: 'Invalid page parameter.'  });
+    if (isNaN(page) || page < 1) return res.status(400).json({ status: false, message: 'Invalid page parameter.' });
     if (isNaN(limit) || limit < 1) return res.status(400).json({ status: false, message: 'Invalid limit parameter.' });
 
     console.log(`Fetching order history — userId: ${userId}, filter: ${filter}, page: ${page}, limit: ${limit}`);
@@ -133,7 +134,7 @@ exports.getLastOrderAddress = async (req, res) => {
     const hasAddressData = lastAddress.buildingType && (
       (lastAddress.buildingType === 'Apartment' && (lastAddress.buildingNo || lastAddress.buildingName)) ||
       (lastAddress.buildingType === 'House' && lastAddress.houseNo) ||
-      lastAddress.streetName || 
+      lastAddress.streetName ||
       lastAddress.city
     );
 
@@ -307,9 +308,9 @@ exports.getRetailOrderInvoiceByOrderId = async (req, res) => {
   try {
     const { orderId } = req.params; // Changed from orderId to processOrderId for clarity
     const { userId } = req.user;
-    
+
     const processOrderId = orderId;
-    
+
     console.log("Fetching invoice for processOrderId:", processOrderId, "for userId:", userId);
 
     const invoice = await RetailOrderDao.getRetailOrderInvoiceByOrderIdDao(processOrderId, userId);
@@ -349,7 +350,7 @@ exports.getOrderAdditionalItems = async (req, res) => {
       message: "Additional items fetched successfully",
       data: additionalItems
     });
-    
+
     console.log("getOrderAdditionalItems executed for orderId:", orderId);
     console.log("Additional items:", additionalItems);
   } catch (error) {
@@ -361,138 +362,129 @@ exports.getOrderAdditionalItems = async (req, res) => {
   }
 };
 
+const BUSINESS_TZ = "Asia/Colombo";
+
 exports.checkCouponAvalability = async (req, res) => {
   try {
     const { userId } = req.user;
-    const { coupon, deliveryMethod } = await ValidateSchema.couponValidationSchema.validateAsync(req.body);
+    const { coupon, deliveryMethod } =
+      await ValidateSchema.couponValidationSchema.validateAsync(req.body);
 
-    console.log('coupon detailsss', req.body);
+    console.log('coupon details', req.body);
 
-    const currentDate = new Date();
     let discount = 0;
 
-    // Existing formatter (used for discount): 0 to 2 decimals
-    const formatPrice = (price) => {
-      return parseFloat(price).toLocaleString('en-US', {
+    const formatPrice = (price) =>
+      parseFloat(price).toLocaleString('en-US', {
         minimumFractionDigits: 0,
         maximumFractionDigits: 2
       });
-    };
 
-    // NEW: always 2 decimals, e.g. 3,000.00 (used for priceLimit)
-    const formatPriceLimit = (price) => {
-      return parseFloat(price).toLocaleString('en-US', {
+    const formatPriceLimit = (price) =>
+      Number(price).toLocaleString('en-US', {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2
       });
-    };
+
+    const fail = (status, message, extra = {}) =>
+      res.status(status).json({ status: false, message, discount, ...extra });
 
     const couponData = await RetailOrderDao.getCouponDetailsDao(coupon);
     console.log("Coupon data:", couponData);
 
-    // Null check moved BEFORE accessing couponData properties
     if (!couponData) {
-      return res.status(404).json({
-        status: false,
-        message: "Coupon not found.",
-        discount
-      });
+      return fail(404, "Coupon not found.");
     }
-
-    const startDate = new Date(couponData.startDate);
-    const endDate = new Date(couponData.endDate);
 
     if (couponData.status === 'Disabled') {
-      return res.status(404).json({
-        status: false,
-        message: "Coupon doesn't available now.",
-        discount
-      });
+      return fail(400, "This coupon isn't available right now.");
     }
 
-    // Check both possible spellings for Free Delivery coupon
-    const isFreeDeliveryCoupon = couponData.type === 'Free Delivery' || couponData.type === 'Free Delivary';
+    const isFreeDeliveryCoupon =
+      couponData.type === 'Free Delivery' || couponData.type === 'Free Delivary';
 
-    if (isFreeDeliveryCoupon && deliveryMethod === 'pickup') {
-      return res.status(400).json({
-        status: false,
-        message: "Delivery-free coupons cannot be applied to In-store Pickup orders.",
-        discount
-      });
+    if (isFreeDeliveryCoupon && String(deliveryMethod || '').toLowerCase() === 'pickup') {
+      return fail(400, "Delivery-free coupons cannot be applied to In-store Pickup orders.");
     }
 
-    console.log(currentDate, startDate);
-
-    if (currentDate < startDate) {
-      return res.status(400).json({
-        status: false,
-        message: `This coupon will be valid from ${startDate.toLocaleDateString()}`,
-        discount
-      });
+    // Date checks: day strings compared in the business timezone
+    const today = getLocalDateString(BUSINESS_TZ);
+    if (couponData.startDay && today < couponData.startDay) {
+      return fail(400, `This coupon will be valid from ${formatDay(couponData.startDay)}`);
     }
-
-    if (currentDate > endDate) {
-      return res.status(400).json({
-        status: false,
-        message: `This coupon has expired on ${endDate.toLocaleDateString()}`,
-        discount
-      });
+    if (couponData.endDay && today > couponData.endDay) {
+      return fail(400, `This coupon has expired on ${formatDay(couponData.endDay)}`);
     }
 
     const cartPackage = await athDao.getCartPackageInfoDao(userId);
     const items = await athDao.getCartAdditionalInfoDao(userId);
-    const cartObj = {
-      price: parseFloat(cartPackage.price) + parseFloat(items.price),
-      count: parseFloat(cartPackage.count) + parseFloat(items.count)
-    };
-    console.log(cartObj);
 
-    const minPurchaseError = () =>
-      res.status(400).json({
-        status: false,
-        message: `This coupon is valid for minimum purchase of Rs. ${formatPriceLimit(couponData.priceLimit)}`,
-        discount
-      });
+    const packagePrice = parseFloat(cartPackage.price) || 0;
+    const packageCount = Number(cartPackage.count) || 0;
+    const itemsPrice = parseFloat(items.price) || 0;
+    const cartTotal = packagePrice + itemsPrice;
+    console.log({ packagePrice, packageCount, itemsPrice, cartTotal });
 
-    if (couponData.type === 'Percentage') {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = (cartObj.price * couponData.percentage / 100);
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = (cartObj.price * couponData.percentage / 100);
-      }
-    } else if (couponData.type === 'Fixed Amount') {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = couponData.fixDiscount;
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = couponData.fixDiscount;
-      }
-    } else if (isFreeDeliveryCoupon) {
-      if (couponData.checkLimit === 1) {
-        if (cartObj.price >= couponData.priceLimit) {
-          discount = 0; // delivery charge is removed on the frontend
-        } else {
-          return minPurchaseError();
-        }
-      } else {
-        discount = 0; // delivery charge is removed on the frontend
-      }
-    } else {
-      return res.status(400).json({
-        status: false,
-        message: "Invalid coupon type.",
-        discount
-      });
+    // "Applicable To" rule
+    const isPackageOnly = couponData.applicatedTo === 'Package Only';
+
+    if (isPackageOnly && packageCount <= 0) {
+      return fail(400, "Valid only for orders containing at least one package.");
     }
 
-    res.status(200).json({
+    const applicableAmount = isPackageOnly ? packagePrice : cartTotal;
+
+    // Promo / Voucher usage rules
+    const usage = await RetailOrderDao.getCouponUsageDao(couponData.id, userId);
+
+    if (couponData.category === 'Promos') {
+      if (usage.userUsed > 0) {
+        return fail(400, "You have already used this promo coupon.");
+      }
+    } else if (couponData.category === 'Vouchers') {
+      if ((Number(couponData.usedCount) || 0) >= (Number(couponData.allowCount) || 0)) {
+        return fail(400, "The coupon has already reached its maximum number of uses.");
+      }
+      if (usage.userUsed > 0) {
+        return fail(400, "You have already redeemed this voucher.");
+      }
+    }
+
+    const isPercentage = couponData.type === 'Percentage';
+    const isFixedAmount = couponData.type === 'Fixed Amount';
+
+    if (!isPercentage && !isFixedAmount && !isFreeDeliveryCoupon) {
+      return fail(400, "Invalid coupon type.");
+    }
+
+    // Minimum purchase, measured on the WHOLE cart (packages + products),
+    // even for Package Only coupons. Only the discount itself is limited to the package amount.
+    if (Number(couponData.checkLimit) === 1 && cartTotal < Number(couponData.priceLimit)) {
+      return fail(
+        400,
+        `This coupon is valid for minimum purchase of Rs. ${formatPriceLimit(couponData.priceLimit)}`
+      );
+    }
+
+    if (isPercentage) {
+      discount = applicableAmount * (Number(couponData.percentage) || 0) / 100;
+    } else if (isFixedAmount) {
+      const fixDiscount = Number(couponData.fixDiscount) || 0;
+      if (fixDiscount >= applicableAmount) {
+        return fail(
+          400,
+          isPackageOnly
+            ? "Package total must be greater than the voucher value."
+            : "Order total must be greater than the Promo Coupon or Voucher value.",
+          { discount: 0 }
+        );
+      }
+      discount = fixDiscount;
+    } else {
+      discount = 0;
+    }
+
+    return res.status(200).json({
       status: true,
       message: "Coupon is valid.",
       discount: formatPrice(discount),
@@ -500,13 +492,12 @@ exports.checkCouponAvalability = async (req, res) => {
     });
   } catch (err) {
     console.error("Error checking coupon availability:", err);
-    res.status(500).json({
+    return res.status(500).json({
       status: false,
       message: "Invalid coupon code",
     });
   }
 };
-
 exports.getSavedAddresses = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -553,7 +544,7 @@ exports.getOrderConfirmation = async (req, res) => {
 
     console.log("Fetching order confirmation for processOrderId:", processOrderId, "for userId:", userId);
 
-    const data = await  RetailOrderDao.getOrderConfirmationDao(processOrderId, userId, buyerType);
+    const data = await RetailOrderDao.getOrderConfirmationDao(processOrderId, userId, buyerType);
 
     if (!data) {
       return res.status(404).json({ status: false, message: "Order not found" });

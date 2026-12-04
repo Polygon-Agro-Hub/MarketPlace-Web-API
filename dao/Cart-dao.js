@@ -6,6 +6,8 @@ const {
 
 const QRCode = require('qrcode');
 const uploadFileToS3 = require('../middlewares/s3upload');
+const { getLocalDateString, formatDay } = require("../utils/coupon-date");
+const BUSINESS_TZ = "Asia/Colombo";
 
 exports.getTrueCart = (userId) => {
   return new Promise((resolve, reject) => {
@@ -533,10 +535,278 @@ exports.saveOrderPackageWithTransaction = (connection, processOrderId, packageDa
   });
 };
 
+// ============================================================================
+// CART DAO CHANGES
+//
+//  A) Paste the COUPON HELPERS block near the top of the cart DAO file,
+//     right after the `require(...)` lines (it uses `collectionofficer`).
+//  B) Replace your existing `exports.createProcessOrderWithTransaction`
+//     with the version at the bottom (adds `couponId`).
+//
+// Every other function in the file stays as it is.
+// ============================================================================
+
+
+// ============================================================================
+// A) COUPON HELPERS
+// ============================================================================
+
+const MAX_USES_MESSAGE = "The coupon has already reached its maximum number of uses.";
+
+// Thrown for any "this coupon can't be used" case so controllers can answer
+// with a clean 400 instead of a generic 500.
+class CouponError extends Error {
+  constructor(message, code = "COUPON_UNAVAILABLE") {
+    super(message);
+    this.name = "CouponError";
+    this.code = code;
+    this.isCouponError = true;
+  }
+}
+exports.CouponError = CouponError;
+
+const runQuery = (queryable, sql, params = []) =>
+  new Promise((resolve, reject) => {
+    queryable.query(sql, params, (err, rows) => (err ? reject(err) : resolve(rows)));
+  });
+
+// processorders.couponType is ENUM('Free Delivery','Percentage','Fixed Amount'),
+// so the misspelled "Free Delivary" must be normalised before it is stored.
+const normalizeCouponType = (type) => (type === "Free Delivary" ? "Free Delivery" : type);
+
+// How many times this user (same id OR same email) already used this coupon
+const getUserCouponUsage = async (queryable, couponId, userId) => {
+  const rows = await runQuery(
+    queryable,
+    `
+    SELECT COUNT(*) AS userUsed
+    FROM processorders po
+    JOIN orders o ON o.id = po.orderId
+    JOIN marketplaceusers u ON u.id = o.userId
+    WHERE po.couponId = ?
+      AND (
+        u.id = ?
+        OR (u.email IS NOT NULL
+            AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
+      )
+    `,
+    [couponId, userId, userId]
+  );
+  return Number(rows[0]?.userUsed) || 0;
+};
+
+// Cart amounts for the Fixed Amount check, worked out from the live cart in the DB
+// (same math as getCartPackageInfoDao / getCartAdditionalInfoDao):
+//   packageTotal = packages only, cartTotal = packages + additional items.
+exports.getCartCouponTotalsDao = async (cartId) => {
+  const [pkgRows, itemRows] = await Promise.all([
+    runQuery(
+      collectionofficer,
+      `SELECT COALESCE(SUM((MP.productPrice + MP.packingFee + MP.serviceFee) * CP.qty), 0) AS price
+         FROM cartpackage CP
+         JOIN marketplacepackages MP ON MP.id = CP.packageId
+        WHERE CP.cartId = ?`,
+      [cartId]
+    ),
+    runQuery(
+      collectionofficer,
+      `SELECT COALESCE(SUM(
+                CASE WHEN AI.unit = 'g'
+                     THEN MPI.discountedPrice * (AI.qty / 1000)
+                     ELSE MPI.discountedPrice * AI.qty END
+              ), 0) AS price
+         FROM cartadditionalitems AI
+         JOIN marketplaceitems MPI ON MPI.id = AI.productId
+        WHERE AI.cartId = ?`,
+      [cartId]
+    ),
+  ]);
+  const packageTotal = Number(pkgRows[0]?.price) || 0;
+  const itemsTotal = Number(itemRows[0]?.price) || 0;
+  return { packageTotal, itemsTotal, cartTotal: packageTotal + itemsTotal };
+};
+
+// Shared rule check. With lock = true the coupon row is locked (SELECT ... FOR UPDATE)
+// until the surrounding transaction ends, so two orders using the same coupon
+// are checked one after the other and can't both take the last slot.
+const evaluateCoupon = async (
+  queryable,
+  { couponCode, userId, deliveryMethod, hasPackages, cartTotals, lock }
+) => {
+  // Codes are uppercase only. Normalising here covers every caller, even if the
+  // request skipped the frontend / Joi conversion. (The column's collation is
+  // case-insensitive, so older lowercase codes in the table still match.)
+  const normalizedCode = String(couponCode || "").trim().toUpperCase();
+
+  const rows = await runQuery(
+    queryable,
+    `SELECT *,
+          DATE_FORMAT(startDate, '%Y-%m-%d') AS startDay,
+          DATE_FORMAT(endDate,   '%Y-%m-%d') AS endDay
+     FROM coupon WHERE code = ? LIMIT 1 ${lock ? "FOR UPDATE" : ""}`,
+    [normalizedCode]
+  );
+  const coupon = rows[0];
+
+  if (!coupon) {
+    throw new CouponError("Coupon not found.", "COUPON_NOT_FOUND");
+  }
+
+  const COUPON_UNAVAILABLE_MESSAGE = "This coupon isn't available right now.";
+
+  if (coupon.status === "Disabled") {
+    throw new CouponError(COUPON_UNAVAILABLE_MESSAGE, "COUPON_DISABLED");
+  }
+
+  const isFreeDelivery = coupon.type === "Free Delivery" || coupon.type === "Free Delivary";
+  if (isFreeDelivery && String(deliveryMethod || "").toLowerCase() === "pickup") {
+    throw new CouponError(
+      "Delivery-free coupons cannot be applied to In-store Pickup orders.",
+      "COUPON_NOT_FOR_PICKUP"
+    );
+  }
+
+  // Date checks: day strings compared in the business timezone
+  const today = getLocalDateString(BUSINESS_TZ);
+  if (coupon.startDay && today < coupon.startDay) {
+    throw new CouponError(
+      `This coupon will be valid from ${formatDay(coupon.startDay)}`,
+      "COUPON_NOT_STARTED"
+    );
+  }
+  if (coupon.endDay && today > coupon.endDay) {
+    throw new CouponError(
+      `This coupon has expired on ${formatDay(coupon.endDay)}`,
+      "COUPON_EXPIRED"
+    );
+  }
+
+  // "Applicable To" = Package Only: the order must contain at least one package.
+  // ("Entire Value", or NULL on older coupons, has no extra requirement.)
+  if (coupon.applicatedTo === "Package Only" && !hasPackages) {
+    throw new CouponError(
+      "Valid only for orders containing at least one package.",
+      "COUPON_PACKAGE_ONLY"
+    );
+  }
+
+  const userUsed = await getUserCouponUsage(queryable, coupon.id, userId);
+
+  if (coupon.category === "Promos") {
+    if (userUsed > 0) {
+      throw new CouponError("You have already used this promo coupon.", "PROMO_ALREADY_USED");
+    }
+  } else if (coupon.category === "Vouchers") {
+    if ((Number(coupon.usedCount) || 0) >= (Number(coupon.allowCount) || 0)) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
+    if (userUsed > 0) {
+      throw new CouponError("You have already redeemed this voucher.", "VOUCHER_ALREADY_USED");
+    }
+  }
+
+  // Minimum purchase, measured on the WHOLE cart (packages + products),
+  // even for Package Only coupons. Only checked when the caller passes the live cart totals.
+  const priceLimit = Number(coupon.priceLimit);
+  if (
+    cartTotals &&
+    Number(coupon.checkLimit) === 1 &&
+    Number.isFinite(priceLimit) &&
+    cartTotals.cartTotal < priceLimit
+  ) {
+    const limit = priceLimit.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    throw new CouponError(
+      `This coupon is valid for minimum purchase of Rs. ${limit}`,
+      "COUPON_MIN_PURCHASE"
+    );
+  }
+
+  // Fixed Amount (Promos and Vouchers): the coupon value must be smaller than the amount
+  // it comes off (package total for Package Only, the whole cart otherwise).
+  // Only checked when the caller passes the live cart totals.
+  if (cartTotals && coupon.type === "Fixed Amount") {
+    const isPackageOnly = coupon.applicatedTo === "Package Only";
+    const base = isPackageOnly ? cartTotals.packageTotal : cartTotals.cartTotal;
+    if ((Number(coupon.fixDiscount) || 0) >= base) {
+      throw new CouponError(
+        isPackageOnly
+          ? "Package total must be greater than the voucher value."
+          : "Order total must be greater than the Promo Coupon or Voucher value.",
+        isPackageOnly ? "PACKAGE_TOTAL_TOO_LOW" : "COUPON_EXCEEDS_TOTAL"
+      );
+    }
+  }
+
+  return coupon;
+};
+
+// Read-only pre-check (no lock, no changes). Used BEFORE sending a customer to
+// the payment gateway so most failures are caught before any money moves.
+exports.assertCouponUsableDao = async ({ couponCode, userId, deliveryMethod, hasPackages, cartTotals }) => {
+  const coupon = await evaluateCoupon(collectionofficer, {
+    couponCode,
+    userId,
+    deliveryMethod,
+    hasPackages,
+    cartTotals,
+    lock: false,
+  });
+  return { couponId: coupon.id, category: coupon.category, type: normalizeCouponType(coupon.type) };
+};
+
+// Order-time check + claim, INSIDE the order transaction.
+//  1. Locks the coupon row and re-runs every rule against the live data
+//     (this is what catches "count was fine at verify time, exceeded now").
+//  2. For vouchers, claims one slot with a guarded UPDATE:
+//        usedCount = usedCount + 1  WHERE usedCount < allowCount
+//     allowCount is never touched. 0 affected rows => limit reached.
+//  If the transaction rolls back later, the increment rolls back with it.
+exports.reserveCouponWithTransaction = async (
+  connection,
+  { couponCode, userId, deliveryMethod, hasPackages, cartTotals }
+) => {
+  const coupon = await evaluateCoupon(connection, {
+    couponCode,
+    userId,
+    deliveryMethod,
+    hasPackages,
+    cartTotals,
+    lock: true,
+  });
+
+  if (coupon.category === "Vouchers") {
+    const result = await runQuery(
+      connection,
+      `UPDATE coupon
+         SET usedCount = COALESCE(usedCount, 0) + 1
+       WHERE id = ?
+         AND COALESCE(usedCount, 0) < COALESCE(allowCount, 0)`,
+      [coupon.id]
+    );
+    if (result.affectedRows === 0) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
+  }
+
+  return {
+    couponId: coupon.id,
+    category: coupon.category,
+    type: normalizeCouponType(coupon.type),
+  };
+};
+
+
+// ============================================================================
+// B) createProcessOrderWithTransaction  (full function, replaces the old one)
+//    Change: `couponId` is destructured, added to the INSERT and the values.
+// ============================================================================
+
 exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
   return new Promise((resolve, reject) => {
 
-    
     const {
       orderId,
       transactionId,
@@ -548,8 +818,9 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
       status,
       reportStatus,
       sheduleDate,
-      isConfirmed,             // NEW: 1 when this order's date is the earliest possible date
+      isConfirmed,             // 1 when this order's date is the earliest possible date
       isCoupon,
+      couponId,                // NEW: coupon.id (null when no coupon / non-paying recurring row)
       couponValue,
       couponType,
       total,
@@ -647,8 +918,8 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
                 orderId, invNo, transactionId, paymentMethod, 
                 isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
                 isConfirmed,
-                isCoupon, couponType, couponValue, total, fullTotal, discount, deliveryCharge
-              ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+              ) VALUES (?, @new_inv_no, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
 
             const values = [
@@ -663,10 +934,11 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
               reportStatus || null,
               qrCodeUrl,
               sheduleDate || null,
-              isConfirmed ? 1 : 0,   // NEW
-              isCoupon,
-              couponType,
-              couponValue,
+              isConfirmed ? 1 : 0,
+              isCoupon ? 1 : 0,
+              couponId || null,        // NEW
+              couponType || null,
+              couponValue || 0,
               total,
               fullTotal,
               discount,
@@ -688,7 +960,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
                   insertId: insertResults.insertId,
                   invNo: invNo,
                   qrCodeUrl: qrCodeUrl,
-                  isConfirmed: isConfirmed ? 1 : 0   // NEW: handy for the response
+                  isConfirmed: isConfirmed ? 1 : 0
                 });
               }
             });

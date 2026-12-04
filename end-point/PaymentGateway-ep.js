@@ -362,6 +362,7 @@ exports.initiatePayment = async (req, res) => {
       flatNumber, floorNumber, deliveryMethod, title, phone1, fullName,
       centerId, deliveryDate, scheduleType, selectedDays = null,
       validPeriod = null, sheduleDate = null,
+      isCoupon = false, couponCode = null,   // NEW
     } = checkoutDetails;
 
     if (!deliveryMethod || !title || !phone1 || !fullName) {
@@ -390,6 +391,41 @@ exports.initiatePayment = async (req, res) => {
     } else if (deliveryMethod === "pickup") {
       if (!centerId) {
         return res.status(400).json({ error: "Center ID is required for pickup delivery" });
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 3b. NEW: coupon pre-check BEFORE the customer is sent to the gateway.
+    //     Read-only (no lock, no usedCount change). The real check + claim runs
+    //     when the order is actually placed (reserveCouponWithTransaction); this
+    //     just stops people paying for an order that would be rejected because
+    //     the coupon is already used up / already used by them / expired.
+    // ------------------------------------------------------------------
+    if (isCoupon) {
+      if (!String(couponCode || "").trim()) {
+        return res.status(400).json({
+          status: false,
+          message: "Coupon code is required when a coupon is applied",
+        });
+      }
+      try {
+        await CartDao.assertCouponUsableDao({
+          couponCode: String(couponCode).trim(),
+          userId,
+          deliveryMethod,
+          hasPackages: cartItems.some((item) => item.itemType === "package"),
+          // live cart amounts, for the Fixed Amount vs order total rule
+          cartTotals: await CartDao.getCartCouponTotalsDao(cartId),
+        });
+      } catch (couponErr) {
+        if (couponErr.isCouponError) {
+          return res.status(400).json({
+            status: false,
+            code: couponErr.code || "COUPON_UNAVAILABLE",
+            message: couponErr.message,
+          });
+        }
+        throw couponErr;
       }
     }
 
@@ -520,6 +556,7 @@ exports.initiatePayment = async (req, res) => {
 
     // ------------------------------------------------------------------
     // 8. Pending checkout payload: everything needed to place the order later
+    //    (checkoutDetails.isCoupon / couponCode travel inside ...value)
     // ------------------------------------------------------------------
     const finalPayload = {
       ...value,
