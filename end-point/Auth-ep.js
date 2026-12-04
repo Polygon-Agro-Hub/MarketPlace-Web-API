@@ -1,16 +1,18 @@
 const jwt = require("jsonwebtoken");
 const athDao = require("../dao/Auth-dao");
-const ValidateSchema = require('../validations/Auth-validation')
+const ValidateSchema = require("../validations/Auth-validation");
 const bcrypt = require("bcryptjs");
-const nodemailer = require('nodemailer');
+const nodemailer = require("nodemailer");
 const { v4: uuidv4 } = require("uuid");
 
-const { OAuth2Client } = require('google-auth-library');
+const { OAuth2Client } = require("google-auth-library");
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-const uploadFileToS3 = require('../middlewares/s3upload');
-const deleteFromS3 = require('../middlewares/s3delete');
-const path = require('path');
-const fs = require('fs');
+const uploadFileToS3 = require("../middlewares/s3upload");
+const deleteFromS3 = require("../middlewares/s3delete");
+const path = require("path");
+const fs = require("fs");
+const crypto = require("crypto");
+const { encryptPayload, decryptPayload } = require("../utils/resetCrypto");
 
 function isEmail(input) {
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -34,7 +36,7 @@ function fileNameFromUrl(url) {
 function buildWholesaleInfo(row) {
   return {
     reference: `#WHL-${String(row.id).padStart(4, "0")}`,
-    reviewStatus: row.approveStatus,       // "To Review" | "Reject"
+    reviewStatus: row.approveStatus, // "To Review" | "Reject"
     submittedAt: row.createdAt,
     reviewedAt: row.approvedAt || null,
     fileName: fileNameFromUrl(row.brImg),
@@ -46,47 +48,92 @@ exports.userLogin = async (req, res) => {
   console.log(fullUrl);
 
   try {
-    console.log('Request body---', req.body);
-    const validateSchema = await ValidateSchema.loginAdminSchema.validateAsync(req.body);
-    const { email, password, buyerType } = validateSchema;
+    console.log("Request body---", req.body);
+    const validateSchema = await ValidateSchema.loginAdminSchema.validateAsync(
+      req.body,
+    );
+    const { email, password } = validateSchema;
 
-    console.log('Login attempt with:', {
-      input: email,
-      inputType: isEmail(email) ? 'email' : isPhoneNumber(email) ? 'phone' : 'unknown',
-      buyerType
-    });
+    let loginType;
+
+    if (isEmail(email)) loginType = "email";
+    else if (isPhoneNumber(email)) loginType = "phone";
+    else {
+      return res.status(400).json({
+        status: false,
+        message: "Invalid email or phone number format.",
+      });
+    }
+
+    const accounts = await athDao.getBuyerTypesByIdentifier(email, loginType);
+
+    if (!accounts.length) {
+      return res.status(401).json({
+        status: false,
+        message: "User not found or invalid account type.",
+      });
+    }
+
+    let buyerType = null;
+    const sorted = [...accounts].sort((a, b) =>
+      a.buyerType === b.buyerType ? 0 : a.buyerType === "Retail" ? -1 : 1,
+    );
+
+    for (const acc of sorted) {
+      if (acc.password && bcrypt.compareSync(password, acc.password)) {
+        buyerType = acc.buyerType;
+        break;
+      }
+    }
+
+    if (!buyerType) {
+      const anyPassword = accounts.some((a) => a.password);
+      return res.status(401).json({
+        status: false,
+        message: anyPassword
+          ? "Incorrect password."
+          : "Account found but no password is set. Please contact support to set up your password.",
+      });
+    }
 
     let user = null;
 
     // Determine login type and use appropriate DAO
     if (isEmail(email)) {
-      console.log('Using email login...');
+      console.log("Using email login...");
       user = await athDao.userLoginByEmail(email, buyerType);
     } else if (isPhoneNumber(email)) {
-      console.log('Using phone login...');
+      console.log("Using phone login...");
       user = await athDao.userLoginByPhone(email, buyerType);
     } else {
       return res.status(400).json({
         status: false,
-        message: "Invalid email or phone number format."
+        message: "Invalid email or phone number format.",
       });
     }
 
-    console.log('Final user found:', user ? {
-      id: user.id,
-      email: user.email,
-      phone: user.phoneCode ? `${user.phoneCode}${user.phoneNumber}` : 'N/A',
-      hasPassword: user.password !== null,
-      passwordLength: user.password ? user.password.length : 0,
-      isMarketPlaceUser: user.isMarketPlaceUser,
-      firstTimeUser: user.firstTimeUser || 0,
-      nearesCity: user.nearesCity || null
-    } : null);
+    console.log(
+      "Final user found:",
+      user
+        ? {
+            id: user.id,
+            email: user.email,
+            phone: user.phoneCode
+              ? `${user.phoneCode}${user.phoneNumber}`
+              : "N/A",
+            hasPassword: user.password !== null,
+            passwordLength: user.password ? user.password.length : 0,
+            isMarketPlaceUser: user.isMarketPlaceUser,
+            firstTimeUser: user.firstTimeUser || 0,
+            nearesCity: user.nearesCity || null,
+          }
+        : null,
+    );
 
     if (!user) {
       return res.status(401).json({
         status: false,
-        message: "User not found or invalid account type."
+        message: "User not found or invalid account type.",
       });
     }
 
@@ -94,7 +141,8 @@ exports.userLogin = async (req, res) => {
     if (!user.password || user.password === null) {
       return res.status(401).json({
         status: false,
-        message: "Account found but no password is set. Please contact support to set up your password."
+        message:
+          "Account found but no password is set. Please contact support to set up your password.",
       });
     }
 
@@ -106,19 +154,21 @@ exports.userLogin = async (req, res) => {
     //   });
     // }
 
-    console.log('Verifying password...');
-    console.log('Password hash from DB:', user.password.substring(0, 20) + '...');
+    console.log("Verifying password...");
+    console.log(
+      "Password hash from DB:",
+      user.password.substring(0, 20) + "...",
+    );
 
     const verify_password = bcrypt.compareSync(password, user.password);
-    console.log('Password verification result:', verify_password);
+    console.log("Password verification result:", verify_password);
 
     if (!verify_password) {
       return res.status(401).json({
         status: false,
-        message: "Incorrect password."
+        message: "Incorrect password.",
       });
     }
-
 
     if (user.buyerType === "Wholesale") {
       const approval = await athDao.getLatestWholesaleApproval(user.id);
@@ -136,7 +186,7 @@ exports.userLogin = async (req, res) => {
       }
     }
 
-    const expirationTime = Math.floor(Date.now() / 1000) + (5 * 60 * 60);
+    const expirationTime = Math.floor(Date.now() / 1000) + 5 * 60 * 60;
 
     const token = jwt.sign(
       {
@@ -148,24 +198,24 @@ exports.userLogin = async (req, res) => {
         cusId: user.cusId,
       },
       process.env.JWT_SECRET,
-      { expiresIn: "5h" }
+      { expiresIn: "5h" },
     );
 
-    console.log('Token generated successfully');
+    console.log("Token generated successfully");
 
     // Get cart information
     const package = await athDao.getCartPackageInfoDao(user.id);
     const items = await athDao.getCartAdditionalInfoDao(user.id);
 
-    const userRow = await athDao.getUserCreditBalanceDao(user.id);  // ← add this
+    const userRow = await athDao.getUserCreditBalanceDao(user.id); // ← add this
 
     const cartObj = {
       price: parseFloat(package?.price || 0) + parseFloat(items?.price || 0),
       count: parseFloat(package?.count || 0) + parseFloat(items?.count || 0),
-      creditBalance: Number(userRow?.creditBalance) || 0,            // ← add this
+      creditBalance: Number(userRow?.creditBalance) || 0, // ← add this
     };
 
-    console.log('Cart info:', cartObj);
+    console.log("Cart info:", cartObj);
 
     return res.status(200).json({
       success: true,
@@ -185,24 +235,23 @@ exports.userLogin = async (req, res) => {
         isPswUpdateed: user.isPswUpdateed || 0,
         isMarketPlaceUser: user.isMarketPlaceUser || 0,
         nearesCity: user.nearesCity || null,
-        cart: cartObj
-      }
+        cart: cartObj,
+      },
     });
-
   } catch (err) {
     console.error("Error during login:", err);
 
-    if (err.name === 'ValidationError') {
+    if (err.name === "ValidationError") {
       return res.status(400).json({
         status: false,
         message: "Invalid input data.",
-        details: err.details
+        details: err.details,
       });
     }
 
     res.status(500).json({
       status: false,
-      error: "An error occurred during login."
+      error: "An error occurred during login.",
     });
   }
 };
@@ -221,13 +270,16 @@ exports.userSignup = async (req, res) => {
     if (isWholesale && !req.file) {
       return res.status(400).json({
         status: false,
-        message: "Business registration document is required for wholesale accounts.",
+        message:
+          "Business registration document is required for wholesale accounts.",
       });
     }
 
     const existingUser = await athDao.getUserByEmail(user.email);
     if (existingUser) {
-      return res.status(400).json({ status: false, message: "Email already in use." });
+      return res
+        .status(400)
+        .json({ status: false, message: "Email already in use." });
     }
 
     const nic = user.nicNumber.toUpperCase();
@@ -236,9 +288,10 @@ exports.userSignup = async (req, res) => {
     if (existingNic) {
       return res.status(400).json({
         status: false,
-        message: docType === "PASS"
-          ? "This Passport ID is already registered."
-          : "This NIC number is already registered.",
+        message:
+          docType === "PASS"
+            ? "This Passport ID is already registered."
+            : "This NIC number is already registered.",
       });
     }
 
@@ -248,11 +301,15 @@ exports.userSignup = async (req, res) => {
       return res.status(409).json({
         status: false,
         type: "restore_required",
-        message: "A closed account exists for this ID. Please confirm that you want to continue with it.",
+        message:
+          "A closed account exists for this ID. Please confirm that you want to continue with it.",
       });
     }
 
-    const hashedPassword = bcrypt.hashSync(user.password, parseInt(process.env.SALT_ROUNDS));
+    const hashedPassword = bcrypt.hashSync(
+      user.password,
+      parseInt(process.env.SALT_ROUNDS),
+    );
 
     // Upload BR to S3 only after all checks have passed
     if (isWholesale && req.file) {
@@ -265,7 +322,11 @@ exports.userSignup = async (req, res) => {
 
     // ---- Restore flow ----
     if (deletedUser && user.restoreAccount) {
-      const restoreResult = await athDao.restoreDeletedUser(deletedUser.id, user, hashedPassword);
+      const restoreResult = await athDao.restoreDeletedUser(
+        deletedUser.id,
+        user,
+        hashedPassword,
+      );
 
       if (isWholesale && brImgUrl) {
         await athDao.addPendingWholesaleUser(deletedUser.id, brImgUrl);
@@ -293,7 +354,10 @@ exports.userSignup = async (req, res) => {
 
     if (signupResult.status) {
       if (isWholesale && brImgUrl) {
-        await athDao.addPendingWholesaleUser(signupResult.data.userId, brImgUrl);
+        await athDao.addPendingWholesaleUser(
+          signupResult.data.userId,
+          brImgUrl,
+        );
       }
 
       return res.status(201).json({
@@ -304,7 +368,7 @@ exports.userSignup = async (req, res) => {
       });
     }
 
-    if (brImgUrl) await deleteFromS3(brImgUrl).catch(() => { });
+    if (brImgUrl) await deleteFromS3(brImgUrl).catch(() => {});
     console.error("Database signup issue:", signupResult);
     return res.status(500).json({
       status: false,
@@ -313,7 +377,11 @@ exports.userSignup = async (req, res) => {
   } catch (err) {
     // Don't leave an orphaned file in S3 if anything failed
     if (brImgUrl) {
-      try { await deleteFromS3(brImgUrl); } catch (e) { console.error("BR cleanup failed:", e.message); }
+      try {
+        await deleteFromS3(brImgUrl);
+      } catch (e) {
+        console.error("BR cleanup failed:", e.message);
+      }
     }
 
     console.error("Error during signup:", err);
@@ -347,18 +415,33 @@ exports.resubmitWholesaleBr = async (req, res) => {
     const { email, password } = req.body;
 
     if (!email || !password) {
-      return res.status(400).json({ status: false, message: "Email and password are required." });
+      return res
+        .status(400)
+        .json({ status: false, message: "Email and password are required." });
     }
     if (!req.file) {
-      return res.status(400).json({ status: false, message: "Business registration document is required." });
+      return res
+        .status(400)
+        .json({
+          status: false,
+          message: "Business registration document is required.",
+        });
     }
 
     let user = null;
-    if (isEmail(email)) user = await athDao.userLoginByEmail(email, "Wholesale");
-    else if (isPhoneNumber(email)) user = await athDao.userLoginByPhone(email, "Wholesale");
+    if (isEmail(email))
+      user = await athDao.userLoginByEmail(email, "Wholesale");
+    else if (isPhoneNumber(email))
+      user = await athDao.userLoginByPhone(email, "Wholesale");
 
-    if (!user || !user.password || !bcrypt.compareSync(password, user.password)) {
-      return res.status(401).json({ status: false, message: "Invalid credentials." });
+    if (
+      !user ||
+      !user.password ||
+      !bcrypt.compareSync(password, user.password)
+    ) {
+      return res
+        .status(401)
+        .json({ status: false, message: "Invalid credentials." });
     }
 
     const latest = await athDao.getLatestWholesaleApproval(user.id);
@@ -379,9 +462,13 @@ exports.resubmitWholesaleBr = async (req, res) => {
     );
 
     // 2. Update the existing record in place
-    const updated = await athDao.updateWholesaleBrById(latest.id, user.id, newBrUrl);
+    const updated = await athDao.updateWholesaleBrById(
+      latest.id,
+      user.id,
+      newBrUrl,
+    );
     if (!updated.status) {
-      await deleteFromS3(newBrUrl).catch(() => { });
+      await deleteFromS3(newBrUrl).catch(() => {});
       newBrUrl = null;
       return res.status(409).json({
         status: false,
@@ -412,10 +499,16 @@ exports.resubmitWholesaleBr = async (req, res) => {
   } catch (err) {
     // Only runs for the new file if the DB update didn't complete
     if (newBrUrl) {
-      try { await deleteFromS3(newBrUrl); } catch (e) { console.error("BR cleanup failed:", e.message); }
+      try {
+        await deleteFromS3(newBrUrl);
+      } catch (e) {
+        console.error("BR cleanup failed:", e.message);
+      }
     }
     console.error("resubmitWholesaleBr error:", err);
-    return res.status(500).json({ status: false, message: "Failed to resubmit documents." });
+    return res
+      .status(500)
+      .json({ status: false, message: "Failed to resubmit documents." });
   }
 };
 
@@ -424,12 +517,19 @@ exports.verifyUserDetails = async (req, res) => {
   console.log(`User verification endpoint hit: ${fullUrl}`);
 
   try {
-    const { email, phoneNumber, phoneCode, nicNumber, docType = "NIC" } = req.body;
+    const {
+      email,
+      phoneNumber,
+      phoneCode,
+      nicNumber,
+      docType = "NIC",
+    } = req.body;
 
     if (!email || !phoneNumber || !phoneCode || !nicNumber) {
       return res.status(400).json({
         status: false,
-        message: "Email, phone number, phone code, and NIC number are required."
+        message:
+          "Email, phone number, phone code, and NIC number are required.",
       });
     }
 
@@ -438,18 +538,23 @@ exports.verifyUserDetails = async (req, res) => {
     if (existingUserByEmail) {
       return res.status(409).json({
         status: false,
-        message: "This email address is already registered. Please use a different email or try logging in.",
-        type: "email_exists"
+        message:
+          "This email address is already registered. Please use a different email or try logging in.",
+        type: "email_exists",
       });
     }
 
     // Phone already registered?
-    const existingUserByPhone = await athDao.getUserByPhoneNumber(phoneNumber, phoneCode);
+    const existingUserByPhone = await athDao.getUserByPhoneNumber(
+      phoneNumber,
+      phoneCode,
+    );
     if (existingUserByPhone) {
       return res.status(409).json({
         status: false,
-        message: "This phone number is already registered. Please use a different phone number or try logging in.",
-        type: "phone_exists"
+        message:
+          "This phone number is already registered. Please use a different phone number or try logging in.",
+        type: "phone_exists",
       });
     }
 
@@ -459,9 +564,10 @@ exports.verifyUserDetails = async (req, res) => {
     if (activeUserByNic) {
       return res.status(409).json({
         status: false,
-        message: docType === "PASS"
-          ? "This Passport ID is already registered. Please use a different Passport ID or try logging in."
-          : "This NIC is already registered. Please use a different NIC or try logging in.",
+        message:
+          docType === "PASS"
+            ? "This Passport ID is already registered. Please use a different Passport ID or try logging in."
+            : "This NIC is already registered. Please use a different NIC or try logging in.",
         type: "nic_exists",
       });
     }
@@ -474,40 +580,40 @@ exports.verifyUserDetails = async (req, res) => {
         deletedAccount: {
           pastOrders: Number(deletedUser.pastOrders) || 0,
           memberSince: deletedUser.memberSince,
-          deletedOn: deletedUser.deletedOn
-        }
+          deletedOn: deletedUser.deletedOn,
+        },
       });
     }
 
     return res.status(200).json({
       status: true,
-      message: "Email, phone number, and NIC number are available for registration.",
-      deletedAccount: null
+      message:
+        "Email, phone number, and NIC number are available for registration.",
+      deletedAccount: null,
     });
-
   } catch (err) {
-    console.error('Error during user verification:', err);
+    console.error("Error during user verification:", err);
 
     if (err.isJoi) {
       return res.status(400).json({
         status: false,
-        message: 'Validation error.',
-        details: err.details.map(detail => detail.message)
+        message: "Validation error.",
+        details: err.details.map((detail) => detail.message),
       });
     }
 
     if (err.status === false) {
       return res.status(500).json({
         status: false,
-        message: err.message || 'Database error during verification.',
-        error: err.error || null
+        message: err.message || "Database error during verification.",
+        error: err.error || null,
       });
     }
 
     res.status(500).json({
       status: false,
-      message: 'An unexpected error occurred during verification.',
-      error: err.message
+      message: "An unexpected error occurred during verification.",
+      error: err.message,
     });
   }
 };
@@ -519,12 +625,14 @@ exports.googleAuth = async (req, res) => {
 
   try {
     // Validate the request body
-    const validatedData = await ValidateSchema.googleAuthSchema.validateAsync(req.body);
+    const validatedData = await ValidateSchema.googleAuthSchema.validateAsync(
+      req.body,
+    );
 
     // Verify the Google token
     const ticket = await googleClient.verifyIdToken({
       idToken: validatedData.token,
-      audience: process.env.GOOGLE_CLIENT_ID
+      audience: process.env.GOOGLE_CLIENT_ID,
     });
 
     const payload = ticket.getPayload();
@@ -539,10 +647,10 @@ exports.googleAuth = async (req, res) => {
       isNewUser = true;
       const userData = {
         email: payload.email,
-        firstName: payload.given_name || '',
-        lastName: payload.family_name || '',
+        firstName: payload.given_name || "",
+        lastName: payload.family_name || "",
         googleId: googleId,
-        imageUrl: payload.picture
+        imageUrl: payload.picture,
       };
 
       const createResult = await athDao.createGoogleUser(userData);
@@ -550,7 +658,7 @@ exports.googleAuth = async (req, res) => {
       if (!createResult.status) {
         return res.status(500).json({
           status: false,
-          message: 'Failed to create user account with Google'
+          message: "Failed to create user account with Google",
         });
       }
 
@@ -565,15 +673,17 @@ exports.googleAuth = async (req, res) => {
         email: user.email,
         firstName: user.firstName,
         lastName: user.lastName,
-        buyerType: user.buyerType || ''
+        buyerType: user.buyerType || "",
       },
       process.env.JWT_SECRET,
-      { expiresIn: "5h" }
+      { expiresIn: "5h" },
     );
 
     return res.status(200).json({
       success: true,
-      message: isNewUser ? "User registered and logged in with Google" : "User logged in with Google",
+      message: isNewUser
+        ? "User registered and logged in with Google"
+        : "User logged in with Google",
       isNewUser,
       token,
       userData: {
@@ -581,92 +691,385 @@ exports.googleAuth = async (req, res) => {
         email: user.email,
         firstName: user.firstName,
         lastName: user.lastName,
-        buyerType: user.buyerType || '',
-        image: user.image
-      }
+        buyerType: user.buyerType || "",
+        image: user.image,
+      },
     });
-
   } catch (error) {
-    console.error('Error during Google authentication:', error);
+    console.error("Error during Google authentication:", error);
 
     if (error.isJoi) {
       return res.status(400).json({
         status: false,
-        message: 'Validation error',
-        details: error.details.map(detail => detail.message)
+        message: "Validation error",
+        details: error.details.map((detail) => detail.message),
       });
     }
 
-    if (error.message === 'Invalid token') {
+    if (error.message === "Invalid token") {
       return res.status(401).json({
         status: false,
-        message: 'Invalid Google token'
+        message: "Invalid Google token",
       });
     }
 
     res.status(500).json({
       status: false,
-      message: 'An error occurred during Google authentication',
-      error: error.message
+      message: "An error occurred during Google authentication",
+      error: error.message,
     });
   }
 };
 
+// old requiremet send reset link and reset password by email
+// exports.forgotPassword = async (req, res) => {
+//   const { email } = req.body;
+//   console.log('email:', email);
+
+//   // DEBUG: Log environment variables (remove in production)
+//   console.log('Environment check:', {
+//     EMAIL_USER: process.env.EMAIL_USER ? 'SET' : 'NOT SET',
+//     EMAIL_PASS: process.env.EMAIL_PASS ? 'SET' : 'NOT SET',
+//     EMAIL_HOST: process.env.EMAIL_HOST || 'NOT SET',
+//     EMAIL_FROM: process.env.EMAIL_FROM || 'NOT SET'
+//   });
+
+//   try {
+//     const user = await athDao.getUserByEmail(email);
+//     if (!user) {
+//       return res.status(200).json({
+//         message: 'It Seems you do not have a account with us using this email !'
+//       });
+//     }
+
+//     console.log('User found:', user);
+//     const resetToken = await athDao.createPasswordResetToken(email);
+
+//     const resetUrl = `${process.env.FRONTEND_URL}reset-password/${resetToken}`;
+//     console.log('Reset URL:', resetUrl);
+
+//     // Validate email credentials before attempting to send
+//     if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
+//       console.error('CRITICAL: Email credentials not configured');
+//       console.error('EMAIL_USER:', process.env.EMAIL_USER ? 'exists' : 'missing');
+//       console.error('EMAIL_PASS:', process.env.EMAIL_PASS ? 'exists' : 'missing');
+
+//       return res.status(500).json({
+//         error: 'Email service is not configured. Please contact support.',
+//         debug: process.env.NODE_ENV === 'development' ? 'Missing EMAIL_USER or EMAIL_PASS' : undefined
+//       });
+//     }
+
+//     const currentDate = new Date().toLocaleDateString();
+
+//     // Check if logo file exists
+//     const logoPath = path.join(__dirname, '..', 'assets', 'email-template-img.png');
+//     console.log('------------------------', logoPath, '----------------');
+//     // C:\Polygon Code Base\Market\MarketPlace-Web-API\assets\email-template-img.png
+
+//     const logoExists = fs.existsSync(logoPath);
+
+//     if (!logoExists) {
+//       console.warn('Logo file not found at:', logoPath);
+//     }
+
+//     // Primary transporter configuration
+//     const transporterConfig = {
+//       host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+//       port: parseInt(process.env.EMAIL_PORT) || 587,
+//       secure: false, // Use TLS
+//       auth: {
+//         user: process.env.EMAIL_USER,
+//         pass: process.env.EMAIL_PASS,
+//       },
+//       tls: {
+//         rejectUnauthorized: false
+//       },
+//       debug: process.env.NODE_ENV === 'development', // Enable debug in development
+//       logger: process.env.NODE_ENV === 'development' // Enable logging in development
+//     };
+
+//     console.log('Creating transporter with config:', {
+//       host: transporterConfig.host,
+//       port: transporterConfig.port,
+//       user: transporterConfig.auth.user,
+//       secure: transporterConfig.secure
+//     });
+
+//     const transporter = nodemailer.createTransport(transporterConfig);
+
+//     const mailOptions = {
+//       from: {
+//         name: 'Polygon',
+//         address: process.env.EMAIL_FROM || process.env.EMAIL_USER
+//       },
+//       to: email,
+//       subject: 'Polygon Password Reset Link',
+//       text: `
+// POLYGON PASSWORD RESET
+
+// Hello from Polygon,
+
+// You requested to reset your password. Please click the link below:
+
+// ${resetUrl}
+
+// If you didn't request this, you can safely ignore this email.
+
+// Thank you,
+// Polygon Team
+// ${currentDate}
+
+// ---
+// This is a transactional email regarding your Polygon account.
+//       `,
+//       html: `
+//       <!DOCTYPE html>
+//       <html>
+//       <head>
+//         <meta charset="utf-8">
+//         <meta name="viewport" content="width=device-width, initial-scale=1.0">
+//         <title>Reset your password</title>
+//       </head>
+//       <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; margin: 0; padding: 0; background-color: #ffffff;">
+//         <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #ffffff; margin: 0; padding: 20px 0;">
+//           <tr>
+//             <td align="center">
+//               <table width="100%" cellpadding="0" cellspacing="0" style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.1);">
+
+//                 <!-- Logo Section -->
+//                 <tr>
+//                   <td style="padding: 40px 40px 20px; text-align: center;">
+//                     ${logoExists
+//           ? `<img src="cid:logo" alt="Polygon" style="max-width: 200px; height: auto;" />`
+//           : `<h2 style="color: #FF7F00; margin: 0;">Polygon</h2>`
+//         }
+//                   </td>
+//                 </tr>
+
+//                 <!-- Header -->
+//                 <tr>
+//                   <td style="padding: 0 40px 30px; text-align: center;">
+//                     <h1 style="margin: 0; font-size: 24px; font-weight: 600; color: #02072C;">Reset your password</h1>
+//                   </td>
+//                 </tr>
+
+//                 <!-- Divider -->
+//                 <tr>
+//                   <td style="padding: 0;">
+//                     <hr style="border: none; border-top: 1px solid #e0e0e0; margin: 0;" />
+//                   </td>
+//                 </tr>
+
+//                 <!-- Content -->
+//                 <tr>
+//                   <td style="padding: 40px;">
+//                     <p style="margin: 0 0 15px; font-size: 16px; color: #333; font-weight: 600;">Hello,</p>
+
+//                     <p style="margin: 0 0 15px; font-size: 15px; color: #333;">We received a request to reset your password for your Polygon account. Click the button below to reset it:</p>
+
+//                 <!-- Button -->
+//                 <table width="100%" cellpadding="0" cellspacing="0">
+//                   <tr>
+//                     <td align="center" style="padding: 25px 0;">
+//                       <a href="${resetUrl}" style="display: inline-block; background-color: #FF7F00; color: #ffffff; font-weight: 600; padding: 14px 50px; text-decoration: none; border-radius: 6px; font-size: 16px;">Reset my password</a>
+//                     </td>
+//                   </tr>
+//                   </table>
+
+//                   <p style="margin: 0 0 10px; font-size: 15px; color: #333;">If the button doesn't work, copy and paste the link into your browser :</p>
+
+//                   <p style="margin: 0 0 30px; padding: 15px; background-color: #FAFAFA; border-radius: 4px;">
+//                     <a href="${resetUrl}" style="color: #2196F3; font-size: 13px; word-break: break-all; text-decoration: none;">${resetUrl}</a>
+//                   </p>
+
+//                   <p style="margin: 0 0 5px; font-size: 15px; color: #333;">Thank you,</p>
+//                   <p style="margin: 0; font-size: 15px; color: #333; font-weight: 600;">The Customer Support Team</p>
+//                 </td>
+//               </tr>
+
+//               <!-- Footer -->
+//               <tr>
+//                 <td style="padding: 30px 40px; text-align: center; background-color: #fafafa; border-top: 1px solid #e0e0e0;">
+//                   <p style="margin: 0 0 10px; font-size: 13px; color: #666;">© ${new Date().getFullYear()} Polygon Holdings Limited. All Rights Reserved.</p>
+//                   <p style="margin: 0; font-size: 12px; color: #999;">Please note that this is an automated message.</p>
+//                 </td>
+//               </tr>
+
+//               </table>
+//             </td>
+//           </tr>
+//         </table>
+//       </body>
+//       </html>
+//       `
+//     };
+
+//     // Only add attachment if logo exists
+//     if (logoExists) {
+//       mailOptions.attachments = [
+//         {
+//           filename: 'logo.png',
+//           path: logoPath,
+//           cid: 'logo'
+//         }
+//       ];
+//     }
+
+//     // Add essential headers
+//     mailOptions.headers = {
+//       'X-Auto-Response-Suppress': 'OOF, AutoReply',
+//       'Precedence': 'bulk',
+//       'X-Mailer': 'GoviMart Service (Node.js)',
+//       'List-Unsubscribe': '<mailto:support@govimart.com?subject=unsubscribe>'
+//     };
+
+//     mailOptions.messageId = `<password-reset-${Date.now()}@govimart.com>`;
+//     mailOptions.priority = 'high';
+
+//     try {
+//       console.log('Attempting to send email...');
+//       const info = await transporter.sendMail(mailOptions);
+//       console.log('Email sent successfully:', info.messageId);
+//       console.log('Response:', info.response);
+
+//       res.status(200).json({
+//         message: 'Please check your emails, a password reset link has been sent.'
+//       });
+//     } catch (emailError) {
+//       console.error('Primary email sending failed:', emailError.message);
+//       console.error('Error code:', emailError.code);
+//       console.error('Full error:', emailError);
+
+//       // Try simplified Gmail configuration as fallback
+//       try {
+//         console.log('Attempting fallback Gmail transport...');
+
+//         const simpleTransporter = nodemailer.createTransport({
+//           service: 'gmail',
+//           auth: {
+//             user: process.env.EMAIL_USER,
+//             pass: process.env.EMAIL_PASS,
+//           },
+//           debug: process.env.NODE_ENV === 'development',
+//           logger: process.env.NODE_ENV === 'development'
+//         });
+
+//         const simpleMailOptions = {
+//           from: `Polygon <${process.env.EMAIL_USER}>`,
+//           to: email,
+//           subject: 'Password Reset Link - Polygon',
+//           text: `Click here to reset your password: ${resetUrl}`,
+//           html: `
+//             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+//               <h2 style="color: #FF7F00;">Polygon Password Reset</h2>
+//               <p>Hello,</p>
+//               <p>You requested to reset your password. Click the button below to reset it:</p>
+//               <p style="margin: 30px 0;">
+//                 <a href="${resetUrl}" style="display: inline-block; background-color: #FF7F00; color: #ffffff; padding: 12px 30px; text-decoration: none; border-radius: 5px;">Reset Password</a>
+//               </p>
+//               <p>If the button doesn't work, copy and paste this link into your browser:</p>
+//               <p style="word-break: break-all; color: #2196F3;">${resetUrl}</p>
+//               <p>If you didn't request this, you can safely ignore this email.</p>
+//               <p>Thank you,<br>Polygon Team</p>
+//             </div>
+//           `
+//         };
+
+//         const fallbackInfo = await simpleTransporter.sendMail(simpleMailOptions);
+//         console.log('Fallback email sent successfully:', fallbackInfo.messageId);
+
+//         res.status(200).json({
+//           message: 'Please check your emails, a password reset link has been sent.'
+//         });
+//       } catch (fallbackError) {
+//         console.error('Fallback email also failed:', fallbackError.message);
+//         console.error('Fallback error code:', fallbackError.code);
+//         console.error('Full fallback error:', fallbackError);
+
+//         res.status(500).json({
+//           error: 'Failed to send password reset email. Please try again later or contact support.',
+//           debug: process.env.NODE_ENV === 'development' ? {
+//             primaryError: emailError.message,
+//             fallbackError: fallbackError.message
+//           } : undefined
+//         });
+//       }
+//     }
+//   } catch (err) {
+//     console.error('Password reset error:', err);
+//     res.status(500).json({ error: 'An error occurred while processing the request.' });
+//   }
+// };
+
+// Controller to validate reset token
+// Validate Reset Token Controller
 
 exports.forgotPassword = async (req, res) => {
   const { email } = req.body;
-  console.log('email:', email);
+  console.log("email:", email);
 
   // DEBUG: Log environment variables (remove in production)
-  console.log('Environment check:', {
-    EMAIL_USER: process.env.EMAIL_USER ? 'SET' : 'NOT SET',
-    EMAIL_PASS: process.env.EMAIL_PASS ? 'SET' : 'NOT SET',
-    EMAIL_HOST: process.env.EMAIL_HOST || 'NOT SET',
-    EMAIL_FROM: process.env.EMAIL_FROM || 'NOT SET'
+  console.log("Environment check:", {
+    EMAIL_USER: process.env.EMAIL_USER ? "SET" : "NOT SET",
+    EMAIL_PASS: process.env.EMAIL_PASS ? "SET" : "NOT SET",
+    EMAIL_HOST: process.env.EMAIL_HOST || "NOT SET",
+    EMAIL_FROM: process.env.EMAIL_FROM || "NOT SET",
   });
 
   try {
     const user = await athDao.getUserByEmail(email);
     if (!user) {
       return res.status(200).json({
-        message: 'It Seems you do not have a account with us using this email !'
+        message:
+          "It Seems you do not have a account with us using this email !",
       });
     }
 
-    console.log('User found:', user);
-    const resetToken = await athDao.createPasswordResetToken(email);
-
-    const resetUrl = `${process.env.FRONTEND_URL}reset-password/${resetToken}`;
-    console.log('Reset URL:', resetUrl);
+    console.log("User found:", user);
+    const resetOtp = await athDao.createPasswordResetToken(email);
 
     // Validate email credentials before attempting to send
     if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-      console.error('CRITICAL: Email credentials not configured');
-      console.error('EMAIL_USER:', process.env.EMAIL_USER ? 'exists' : 'missing');
-      console.error('EMAIL_PASS:', process.env.EMAIL_PASS ? 'exists' : 'missing');
+      console.error("CRITICAL: Email credentials not configured");
+      console.error(
+        "EMAIL_USER:",
+        process.env.EMAIL_USER ? "exists" : "missing",
+      );
+      console.error(
+        "EMAIL_PASS:",
+        process.env.EMAIL_PASS ? "exists" : "missing",
+      );
 
       return res.status(500).json({
-        error: 'Email service is not configured. Please contact support.',
-        debug: process.env.NODE_ENV === 'development' ? 'Missing EMAIL_USER or EMAIL_PASS' : undefined
+        error: "Email service is not configured. Please contact support.",
+        debug:
+          process.env.NODE_ENV === "development"
+            ? "Missing EMAIL_USER or EMAIL_PASS"
+            : undefined,
       });
     }
 
     const currentDate = new Date().toLocaleDateString();
 
     // Check if logo file exists
-    const logoPath = path.join(__dirname, '..', 'assets', 'email-template-img.png');
-    console.log('------------------------', logoPath, '----------------');
-    // C:\Polygon Code Base\Market\MarketPlace-Web-API\assets\email-template-img.png
+    const logoPath = path.join(
+      __dirname,
+      "..",
+      "assets",
+      "email-template-img.png",
+    );
+    console.log("------------------------", logoPath, "----------------");
 
     const logoExists = fs.existsSync(logoPath);
 
     if (!logoExists) {
-      console.warn('Logo file not found at:', logoPath);
+      console.warn("Logo file not found at:", logoPath);
     }
 
     // Primary transporter configuration
     const transporterConfig = {
-      host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+      host: process.env.EMAIL_HOST || "smtp.gmail.com",
       port: parseInt(process.env.EMAIL_PORT) || 587,
       secure: false, // Use TLS
       auth: {
@@ -674,38 +1077,42 @@ exports.forgotPassword = async (req, res) => {
         pass: process.env.EMAIL_PASS,
       },
       tls: {
-        rejectUnauthorized: false
+        rejectUnauthorized: false,
       },
-      debug: process.env.NODE_ENV === 'development', // Enable debug in development
-      logger: process.env.NODE_ENV === 'development' // Enable logging in development
+      debug: process.env.NODE_ENV === "development",
+      logger: process.env.NODE_ENV === "development",
     };
 
-    console.log('Creating transporter with config:', {
+    console.log("Creating transporter with config:", {
       host: transporterConfig.host,
       port: transporterConfig.port,
       user: transporterConfig.auth.user,
-      secure: transporterConfig.secure
+      secure: transporterConfig.secure,
     });
 
     const transporter = nodemailer.createTransport(transporterConfig);
 
     const mailOptions = {
       from: {
-        name: 'Polygon',
-        address: process.env.EMAIL_FROM || process.env.EMAIL_USER
+        name: "Polygon",
+        address: process.env.EMAIL_FROM || process.env.EMAIL_USER,
       },
       to: email,
-      subject: 'Polygon Password Reset Link',
+      subject: "Polygon Password Reset OTP",
       text: `
 POLYGON PASSWORD RESET
 
 Hello from Polygon,
 
-You requested to reset your password. Please click the link below:
+You requested to reset your password.
 
-${resetUrl}
+Your One-Time Password (OTP) is:
 
-If you didn't request this, you can safely ignore this email.
+    ${resetOtp}
+
+This OTP is valid for 3 minutes. Enter it on the password reset screen to continue.
+
+If you did not request a password reset, please ignore this email — your account remains secure.
 
 Thank you,
 Polygon Team
@@ -731,10 +1138,11 @@ This is a transactional email regarding your Polygon account.
                 <!-- Logo Section -->
                 <tr>
                   <td style="padding: 40px 40px 20px; text-align: center;">
-                    ${logoExists
-          ? `<img src="cid:logo" alt="Polygon" style="max-width: 200px; height: auto;" />`
-          : `<h2 style="color: #FF7F00; margin: 0;">Polygon</h2>`
-        }
+                    ${
+                      logoExists
+                        ? `<img src="cid:logo" alt="Polygon" style="max-width: 200px; height: auto;" />`
+                        : `<h2 style="color: #FF7F00; margin: 0;">Polygon</h2>`
+                    }
                   </td>
                 </tr>
           
@@ -751,41 +1159,46 @@ This is a transactional email regarding your Polygon account.
                     <hr style="border: none; border-top: 1px solid #e0e0e0; margin: 0;" />
                   </td>
                 </tr>
-          
-                <!-- Content -->
+
+                <!-- Body Content -->
                 <tr>
-                  <td style="padding: 40px;">
-                    <p style="margin: 0 0 15px; font-size: 16px; color: #333; font-weight: 600;">Hello,</p>
-              
-                    <p style="margin: 0 0 15px; font-size: 15px; color: #333;">We received a request to reset your password for your Polygon account. Click the button below to reset it:</p>
-              
-                <!-- Button -->
-                <table width="100%" cellpadding="0" cellspacing="0">
-                  <tr>
-                    <td align="center" style="padding: 25px 0;">
-                      <a href="${resetUrl}" style="display: inline-block; background-color: #FF7F00; color: #ffffff; font-weight: 600; padding: 14px 50px; text-decoration: none; border-radius: 6px; font-size: 16px;">Reset my password</a>
-                    </td>
-                  </tr>
-                  </table>
-              
-                  <p style="margin: 0 0 10px; font-size: 15px; color: #333;">If the button doesn't work, copy and paste the link into your browser :</p>
-              
-                  <p style="margin: 0 0 30px; padding: 15px; background-color: #FAFAFA; border-radius: 4px;">
-                    <a href="${resetUrl}" style="color: #2196F3; font-size: 13px; word-break: break-all; text-decoration: none;">${resetUrl}</a>
-                  </p>
-              
-                  <p style="margin: 0 0 5px; font-size: 15px; color: #333;">Thank you,</p>
-                  <p style="margin: 0; font-size: 15px; color: #333; font-weight: 600;">The Customer Support Team</p>
-                </td>
-              </tr>
+                  <td style="padding: 30px 40px 10px;">
+                    <p style="margin: 0 0 16px; font-size: 15px; color: #333;">Hello,</p>
+                    <p style="margin: 0 0 16px; font-size: 15px; color: #333;">
+                      We received a request to reset the password for your Polygon account.
+                      Use the One-Time Password (OTP) below to continue:
+                    </p>
+                  </td>
+                </tr>
+
+                <!-- OTP Box -->
+                <tr>
+                  <td style="padding: 10px 40px 20px;" align="center">
+                    <div style="display: inline-block; padding: 18px 40px; background-color: #F5F7FA; border: 1px dashed #FF7F00; border-radius: 8px; letter-spacing: 10px; font-size: 32px; font-weight: 700; color: #02072C; font-family: 'Courier New', monospace;">
+                      ${resetOtp}
+                    </div>
+                  </td>
+                </tr>
+
+                <!-- Expiry + Note -->
+                <tr>
+                  <td style="padding: 0 40px 30px;">
+                    <p style="margin: 0 0 16px; font-size: 14px; color: #555; text-align: center;">
+                      This OTP is valid for <strong>3 minutes</strong>.
+                    </p>
+                    <p style="margin: 0; font-size: 13px; color: #777; text-align: center;">
+                      If you did not request a password reset, please ignore this email — your account remains secure.
+                    </p>
+                  </td>
+                </tr>
           
-              <!-- Footer -->
-              <tr>
-                <td style="padding: 30px 40px; text-align: center; background-color: #fafafa; border-top: 1px solid #e0e0e0;">
-                  <p style="margin: 0 0 10px; font-size: 13px; color: #666;">© ${new Date().getFullYear()} Polygon Holdings Limited. All Rights Reserved.</p>
-                  <p style="margin: 0; font-size: 12px; color: #999;">Please note that this is an automated message.</p>
-                </td>
-              </tr>
+                <!-- Footer -->
+                <tr>
+                  <td style="padding: 30px 40px; text-align: center; background-color: #fafafa; border-top: 1px solid #e0e0e0;">
+                    <p style="margin: 0 0 10px; font-size: 13px; color: #666;">© ${new Date().getFullYear()} Polygon Holdings Limited. All Rights Reserved.</p>
+                    <p style="margin: 0; font-size: 12px; color: #999;">Please note that this is an automated message.</p>
+                  </td>
+                </tr>
           
               </table>
             </td>
@@ -793,108 +1206,125 @@ This is a transactional email regarding your Polygon account.
         </table>
       </body>
       </html>
-      `
+      `,
     };
 
     // Only add attachment if logo exists
     if (logoExists) {
       mailOptions.attachments = [
         {
-          filename: 'logo.png',
+          filename: "logo.png",
           path: logoPath,
-          cid: 'logo'
-        }
+          cid: "logo",
+        },
       ];
     }
 
     // Add essential headers
     mailOptions.headers = {
-      'X-Auto-Response-Suppress': 'OOF, AutoReply',
-      'Precedence': 'bulk',
-      'X-Mailer': 'GoviMart Service (Node.js)',
-      'List-Unsubscribe': '<mailto:support@govimart.com?subject=unsubscribe>'
+      "X-Auto-Response-Suppress": "OOF, AutoReply",
+      Precedence: "bulk",
+      "X-Mailer": "GoviMart Service (Node.js)",
+      "List-Unsubscribe": "<mailto:support@govimart.com?subject=unsubscribe>",
     };
 
     mailOptions.messageId = `<password-reset-${Date.now()}@govimart.com>`;
-    mailOptions.priority = 'high';
+    mailOptions.priority = "high";
 
     try {
-      console.log('Attempting to send email...');
+      console.log("Attempting to send email...");
       const info = await transporter.sendMail(mailOptions);
-      console.log('Email sent successfully:', info.messageId);
-      console.log('Response:', info.response);
+      console.log("Email sent successfully:", info.messageId);
+      console.log("Response:", info.response);
 
       res.status(200).json({
-        message: 'Please check your emails, a password reset link has been sent.'
+        message: "Please check your email. A password reset OTP has been sent.",
       });
     } catch (emailError) {
-      console.error('Primary email sending failed:', emailError.message);
-      console.error('Error code:', emailError.code);
-      console.error('Full error:', emailError);
+      console.error("Primary email sending failed:", emailError.message);
+      console.error("Error code:", emailError.code);
+      console.error("Full error:", emailError);
 
       // Try simplified Gmail configuration as fallback
       try {
-        console.log('Attempting fallback Gmail transport...');
+        console.log("Attempting fallback Gmail transport...");
 
         const simpleTransporter = nodemailer.createTransport({
-          service: 'gmail',
+          service: "gmail",
           auth: {
             user: process.env.EMAIL_USER,
             pass: process.env.EMAIL_PASS,
           },
-          debug: process.env.NODE_ENV === 'development',
-          logger: process.env.NODE_ENV === 'development'
+          debug: process.env.NODE_ENV === "development",
+          logger: process.env.NODE_ENV === "development",
         });
 
         const simpleMailOptions = {
           from: `Polygon <${process.env.EMAIL_USER}>`,
           to: email,
-          subject: 'Password Reset Link - Polygon',
-          text: `Click here to reset your password: ${resetUrl}`,
+          subject: "Polygon Password Reset OTP",
+          text: `
+Your Polygon password reset OTP is: ${resetOtp}
+
+This OTP is valid for 3 minutes. If you did not request a password reset, please ignore this email.
+          `,
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
               <h2 style="color: #FF7F00;">Polygon Password Reset</h2>
               <p>Hello,</p>
-              <p>You requested to reset your password. Click the button below to reset it:</p>
-              <p style="margin: 30px 0;">
-                <a href="${resetUrl}" style="display: inline-block; background-color: #FF7F00; color: #ffffff; padding: 12px 30px; text-decoration: none; border-radius: 5px;">Reset Password</a>
+              <p>You requested to reset your password. Your One-Time Password (OTP) is:</p>
+              <p style="margin: 24px 0; text-align: center;">
+                <span style="display: inline-block; padding: 14px 32px; background-color: #F5F7FA; border: 1px dashed #FF7F00; border-radius: 8px; letter-spacing: 8px; font-size: 28px; font-weight: 700; color: #02072C; font-family: 'Courier New', monospace;">
+                  ${resetOtp}
+                </span>
               </p>
-              <p>If the button doesn't work, copy and paste this link into your browser:</p>
-              <p style="word-break: break-all; color: #2196F3;">${resetUrl}</p>
+              <p>This OTP is valid for <strong>3 minutes</strong>.</p>
               <p>If you didn't request this, you can safely ignore this email.</p>
               <p>Thank you,<br>Polygon Team</p>
             </div>
-          `
+          `,
         };
 
-        const fallbackInfo = await simpleTransporter.sendMail(simpleMailOptions);
-        console.log('Fallback email sent successfully:', fallbackInfo.messageId);
+        const fallbackInfo =
+          await simpleTransporter.sendMail(simpleMailOptions);
+        console.log(
+          "Fallback email sent successfully:",
+          fallbackInfo.messageId,
+        );
 
         res.status(200).json({
-          message: 'Please check your emails, a password reset link has been sent.'
+          message:
+            "Please check your email. A password reset OTP has been sent.",
         });
       } catch (fallbackError) {
-        console.error('Fallback email also failed:', fallbackError.message);
-        console.error('Fallback error code:', fallbackError.code);
-        console.error('Full fallback error:', fallbackError);
+        console.error("Fallback email also failed:", fallbackError.message);
+        console.error("Fallback error code:", fallbackError.code);
+        console.error("Full fallback error:", fallbackError);
 
         res.status(500).json({
-          error: 'Failed to send password reset email. Please try again later or contact support.',
-          debug: process.env.NODE_ENV === 'development' ? {
-            primaryError: emailError.message,
-            fallbackError: fallbackError.message
-          } : undefined
+          error:
+            "Failed to send password reset email. Please try again later or contact support.",
+          debug:
+            process.env.NODE_ENV === "development"
+              ? {
+                  primaryError: emailError.message,
+                  fallbackError: fallbackError.message,
+                }
+              : undefined,
         });
       }
     }
   } catch (err) {
-    console.error('Password reset error:', err);
-    res.status(500).json({ error: 'An error occurred while processing the request.' });
+    console.error("Password reset error:", err);
+    res
+      .status(500)
+      .json({ error: "An error occurred while processing the request." });
   }
 };
 
 // Controller to validate reset token
 // Validate Reset Token Controller
+
 exports.validateResetToken = async (req, res) => {
   try {
     const { token } = req.params;
@@ -905,29 +1335,31 @@ exports.validateResetToken = async (req, res) => {
     if (!tokenData) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid password reset link. Please request a new reset link.'
+        message:
+          "Invalid password reset link. Please request a new reset link.",
       });
     }
 
     res.status(200).json({
       success: true,
-      message: 'Token is valid',
-      email: tokenData.email
+      message: "Token is valid",
+      email: tokenData.email,
     });
   } catch (error) {
-    console.error('Error in validateResetToken:', error);
+    console.error("Error in validateResetToken:", error);
 
     // Check if the error is specifically for expired token
-    if (error.message === 'EXPIRED_TOKEN') {
+    if (error.message === "EXPIRED_TOKEN") {
       return res.status(400).json({
         success: false,
-        message: 'Your password reset link has expired. Please request a new password reset link.'
+        message:
+          "Your password reset link has expired. Please request a new password reset link.",
       });
     }
 
     res.status(500).json({
       success: false,
-      message: 'Server error'
+      message: "Server error",
     });
   }
 };
@@ -936,12 +1368,12 @@ exports.validateResetToken = async (req, res) => {
 exports.resetPassword = async (req, res) => {
   try {
     const { token, newPassword } = req.body;
-    console.log('Reset password request:', req.body);
+    console.log("Reset password request:", req.body);
 
     if (!token || !newPassword) {
       return res.status(400).json({
         success: false,
-        message: 'Missing required fields'
+        message: "Missing required fields",
       });
     }
 
@@ -950,34 +1382,35 @@ exports.resetPassword = async (req, res) => {
     if (!tokenData) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid or expired token'
+        message: "Invalid or expired token",
       });
     }
 
     const { email } = tokenData;
-    console.log('Email from token:', email);
+    console.log("Email from token:", email);
 
     // Proceed with password reset
     await athDao.resetPassword(token, newPassword);
 
     res.status(200).json({
       success: true,
-      message: 'Your password has been updated successfully.'
+      message: "Your password has been updated successfully.",
     });
   } catch (error) {
-    console.error('Error in resetPassword:', error);
+    console.error("Error in resetPassword:", error);
 
     // Check if the error is specifically for expired token
-    if (error.message === 'EXPIRED_TOKEN') {
+    if (error.message === "EXPIRED_TOKEN") {
       return res.status(400).json({
         success: false,
-        message: 'Your password reset link has expired. Please request a new password reset link.'
+        message:
+          "Your password reset link has expired. Please request a new password reset link.",
       });
     }
 
     res.status(500).json({
       success: false,
-      message: error.message || 'Server error'
+      message: error.message || "Server error",
     });
   }
 };
@@ -985,7 +1418,7 @@ exports.resetPassword = async (req, res) => {
 exports.checkPhoneNumber = async (req, res) => {
   const { phoneNumber } = req.body;
 
-  console.log('Checking phone number:', phoneNumber);
+  console.log("Checking phone number:", phoneNumber);
 
   if (!phoneNumber) {
     return res.status(400).json({ message: "Phone number is required" });
@@ -994,7 +1427,11 @@ exports.checkPhoneNumber = async (req, res) => {
   try {
     const user = await athDao.getUserByPhoneNumberAuth(phoneNumber);
     if (user) {
-      return res.status(200).json({ exists: true });
+      const resetKey = encryptPayload(
+        { purpose: "fp_reset", userId: user.id },
+        15 * 60 * 1000,
+      );
+      return res.status(200).json({ exists: true, resetKey });
     } else {
       return res.status(404).json({ exists: false });
     }
@@ -1005,26 +1442,45 @@ exports.checkPhoneNumber = async (req, res) => {
 };
 
 exports.resetPasswordByPhone = async (req, res) => {
-  const { phoneNumber, newPassword } = req.body;
+  const { resetKey, newPassword } = req.body;
 
-  console.log('Reset password by phone request:', req.body);
+  if (!resetKey || !newPassword) {
+    return res
+      .status(400)
+      .json({
+        status: false,
+        message: "Reset key and new password are required",
+      });
+  }
 
-  if (!phoneNumber || !newPassword) {
-    return res.status(400).json({ error: "Phone number and new password are required" });
+  let data;
+  try {
+    data = decryptPayload(resetKey);
+  } catch (e) {
+    return res.status(400).json({
+      status: false,
+      message:
+        e.message === "EXPIRED_TOKEN"
+          ? "Your session has expired. Please start again."
+          : "Invalid request",
+    });
+  }
+  if (data.purpose !== "fp_reset") {
+    return res.status(400).json({ status: false, message: "Invalid request" });
   }
 
   try {
-    const result = await athDao.updatePasswordByPhoneNumber(phoneNumber, newPassword);
-
-    if (!result.status) {
-      return res.status(400).json(result);
-    }
-
-    res.status(200).json(result);
-
+    const result = await athDao.updatePasswordByUserId(
+      data.userId,
+      newPassword,
+    );
+    if (!result.status) return res.status(400).json(result);
+    return res.status(200).json(result);
   } catch (error) {
-    console.error("Error resetting password by phone:", error);
-    res.status(500).json({ error: error.message || "Internal Server Error" });
+    console.error("Error resetting password:", error.message);
+    return res
+      .status(500)
+      .json({ status: false, message: "Internal Server Error" });
   }
 };
 
@@ -1033,18 +1489,15 @@ exports.getprofile = async (req, res) => {
   console.log(fullUrl);
 
   try {
-    const userId = req.user.userId
-
+    const userId = req.user.userId;
 
     // Insert new user into the database
     const newUser = await athDao.getUserProfileDao(userId);
-
 
     res.status(200).json({
       status: true,
 
       data: newUser,
-
     });
   } catch (err) {
     console.error("Error during signup:", err);
@@ -1061,7 +1514,11 @@ exports.updatePassword = async (req, res) => {
   }
 
   try {
-    const result = await athDao.updatePasswordDao(id, currentPassword, newPassword);
+    const result = await athDao.updatePasswordDao(
+      id,
+      currentPassword,
+      newPassword,
+    );
     res.status(200).json({ message: result });
   } catch (error) {
     res.status(400).json({ message: error.message });
@@ -1072,49 +1529,98 @@ exports.editUserProfile = async (req, res) => {
   const userId = req.user.userId;
 
   try {
-    console.log('Request Body for user details:', req.body);
-    const validatedData = await ValidateSchema.editUserProfileSchema.validateAsync(req.body);
+    console.log("Request Body for user details:", req.body);
+    const validatedData =
+      await ValidateSchema.editUserProfileSchema.validateAsync(req.body);
 
-    const { title, firstName, lastName, email, phoneCode, phoneNumber,
-      phoneCode2, phoneNumber2, companyName, companyPhoneCode, companyPhone } = validatedData;
+    const {
+      title,
+      firstName,
+      lastName,
+      email,
+      phoneCode,
+      phoneNumber,
+      phoneCode2,
+      phoneNumber2,
+      companyName,
+      companyPhoneCode,
+      companyPhone,
+    } = validatedData;
 
     const existingUser = await athDao.getUserById(userId);
     if (!existingUser) {
-      return res.status(404).json({ status: false, message: "User not found." });
+      return res
+        .status(404)
+        .json({ status: false, message: "User not found." });
     }
 
     // Check email uniqueness
     if (email !== existingUser.email) {
       const emailExists = await athDao.checkEmailExists(email, userId);
       if (emailExists) {
-        return res.status(400).json({ status: false, message: "Email already exists." });
+        return res
+          .status(400)
+          .json({ status: false, message: "Email already exists." });
       }
     }
 
     // Check primary phone number uniqueness
-    if (phoneNumber !== existingUser.phoneNumber || phoneCode !== existingUser.phoneCode) {
-      const phoneExists = await athDao.checkPhoneExists(phoneCode, phoneNumber, userId);
+    if (
+      phoneNumber !== existingUser.phoneNumber ||
+      phoneCode !== existingUser.phoneCode
+    ) {
+      const phoneExists = await athDao.checkPhoneExists(
+        phoneCode,
+        phoneNumber,
+        userId,
+      );
       if (phoneExists) {
-        return res.status(400).json({ status: false, message: "Phone number already exists." });
+        return res
+          .status(400)
+          .json({ status: false, message: "Phone number already exists." });
       }
     }
 
     // Check company phone number uniqueness (if provided)
     if (companyPhone && companyPhoneCode) {
-      if (companyPhone !== existingUser.companyPhone || companyPhoneCode !== existingUser.companyPhoneCode) {
-        const companyPhoneExists = await athDao.checkPhoneExists(companyPhoneCode, companyPhone, userId);
+      if (
+        companyPhone !== existingUser.companyPhone ||
+        companyPhoneCode !== existingUser.companyPhoneCode
+      ) {
+        const companyPhoneExists = await athDao.checkPhoneExists(
+          companyPhoneCode,
+          companyPhone,
+          userId,
+        );
         if (companyPhoneExists) {
-          return res.status(400).json({ status: false, message: "Company phone number already exists." });
+          return res
+            .status(400)
+            .json({
+              status: false,
+              message: "Company phone number already exists.",
+            });
         }
       }
     }
 
     // Check secondary phone number uniqueness (if provided)
     if (phoneNumber2 && phoneCode2) {
-      if (phoneNumber2 !== existingUser.phoneNumber2 || phoneCode2 !== existingUser.phoneCode2) {
-        const secondaryPhoneExists = await athDao.checkPhoneExists(phoneCode2, phoneNumber2, userId);
+      if (
+        phoneNumber2 !== existingUser.phoneNumber2 ||
+        phoneCode2 !== existingUser.phoneCode2
+      ) {
+        const secondaryPhoneExists = await athDao.checkPhoneExists(
+          phoneCode2,
+          phoneNumber2,
+          userId,
+        );
         if (secondaryPhoneExists) {
-          return res.status(400).json({ status: false, message: "Secondary phone number already exists." });
+          return res
+            .status(400)
+            .json({
+              status: false,
+              message: "Secondary phone number already exists.",
+            });
         }
       }
     }
@@ -1127,7 +1633,11 @@ exports.editUserProfile = async (req, res) => {
       }
       const fileBuffer = req.file.buffer;
       const fileName = req.file.originalname;
-      profilePictureUrl = await uploadFileToS3(fileBuffer, fileName, "marketplaceusers/profile-images");
+      profilePictureUrl = await uploadFileToS3(
+        fileBuffer,
+        fileName,
+        "marketplaceusers/profile-images",
+      );
     }
 
     // Prepare update data
@@ -1142,7 +1652,7 @@ exports.editUserProfile = async (req, res) => {
     };
 
     // Add company details if user is wholesale
-    if (existingUser.buyerType === 'Wholesale') {
+    if (existingUser.buyerType === "Wholesale") {
       updateData.companyName = companyName || null;
       updateData.companyPhoneCode = companyPhoneCode || null;
       updateData.companyPhone = companyPhone || null;
@@ -1150,19 +1660,25 @@ exports.editUserProfile = async (req, res) => {
       updateData.phoneNumber2 = phoneNumber2 || null;
     }
 
-    const result = await athDao.editUserProfileDao(userId, updateData, existingUser.buyerType);
+    const result = await athDao.editUserProfileDao(
+      userId,
+      updateData,
+      existingUser.buyerType,
+    );
 
     return res.status(200).json({
       status: true,
-      message: result.affectedRows === 0 ? "No changes made to profile." : "Profile updated successfully.",
+      message:
+        result.affectedRows === 0
+          ? "No changes made to profile."
+          : "Profile updated successfully.",
       profilePicture: profilePictureUrl,
     });
-
   } catch (err) {
     console.error("Error updating profile:", err.message, err.stack);
     return res.status(500).json({
       status: false,
-      message: err.message || "An error occurred while updating profile."
+      message: err.message || "An error occurred while updating profile.",
     });
   }
 };
@@ -1185,7 +1701,9 @@ exports.getBillingDetails = async (req, res) => {
     });
   } catch (err) {
     console.error("Get Billing Details Error:", err);
-    res.status(500).json({ status: false, message: "Failed to retrieve billing details." });
+    res
+      .status(500)
+      .json({ status: false, message: "Failed to retrieve billing details." });
   }
 };
 
@@ -1195,7 +1713,9 @@ exports.getAllCitiesEP = async (req, res) => {
     res.status(200).json({ status: true, data: cities });
   } catch (err) {
     console.error("Get All Cities Error:", err);
-    res.status(500).json({ status: false, message: "Failed to retrieve cities." });
+    res
+      .status(500)
+      .json({ status: false, message: "Failed to retrieve cities." });
   }
 };
 
@@ -1203,7 +1723,8 @@ exports.saveOrUpdateBillingDetails = async (req, res) => {
   const userId = req.user.userId;
 
   try {
-    const validatedDetails = await ValidateSchema.UserAddressItemsSchema.validateAsync(req.body);
+    const validatedDetails =
+      await ValidateSchema.UserAddressItemsSchema.validateAsync(req.body);
     const addressId = validatedDetails.address?.id || null;
 
     const result = addressId
@@ -1219,7 +1740,9 @@ exports.saveOrUpdateBillingDetails = async (req, res) => {
     if (err.message === "Address not found") {
       return res.status(404).json({ status: false, message: err.message });
     }
-    res.status(500).json({ status: false, message: "Failed to save billing details." });
+    res
+      .status(500)
+      .json({ status: false, message: "Failed to save billing details." });
   }
 };
 
@@ -1228,17 +1751,26 @@ exports.deleteBillingAddress = async (req, res) => {
   const { addressId, buildingType } = req.params;
 
   try {
-    const result = await athDao.deleteBillingAddress(userId, addressId, buildingType);
+    const result = await athDao.deleteBillingAddress(
+      userId,
+      addressId,
+      buildingType,
+    );
     res.status(200).json(result);
   } catch (err) {
     console.error("Delete Billing Address Error:", err.message);
     if (err.message === "Address not found") {
       return res.status(404).json({ status: false, message: err.message });
     }
-    if (err.message === "Invalid building type" || err.message === "Address id and building type are required") {
+    if (
+      err.message === "Invalid building type" ||
+      err.message === "Address id and building type are required"
+    ) {
       return res.status(400).json({ status: false, message: err.message });
     }
-    res.status(500).json({ status: false, message: "Failed to delete address." });
+    res
+      .status(500)
+      .json({ status: false, message: "Failed to delete address." });
   }
 };
 
@@ -1246,7 +1778,7 @@ exports.unsubscribeUser = async (req, res) => {
   const email = req.user.email; // assuming email is available from auth middleware
   const { action } = req.body;
 
-  if (!['unsubscribe', 'stay'].includes(action)) {
+  if (!["unsubscribe", "stay"].includes(action)) {
     return res.status(400).json({
       status: false,
       message: 'Invalid action. Must be "unsubscribe" or "stay".',
@@ -1276,12 +1808,12 @@ exports.submitComplaint = async (req, res) => {
         : [req.body.imageUrls]
       : [];
 
-    console.log('Received imageUrls:', imageUrls);
+    console.log("Received imageUrls:", imageUrls);
 
     if (!userId || !complaintCategoryId || !complaint) {
       return res.status(400).json({
         status: false,
-        message: 'Missing required fields.',
+        message: "Missing required fields.",
       });
     }
 
@@ -1290,9 +1822,9 @@ exports.submitComplaint = async (req, res) => {
     if (lastId) {
       const numericPart = lastId.substring(cusId.length);
       const nextNum = parseInt(numericPart) + 1;
-      nextId = cusId + String(nextNum).padStart(numericPart.length, '0');
+      nextId = cusId + String(nextNum).padStart(numericPart.length, "0");
     } else {
-      nextId = cusId + '001';
+      nextId = cusId + "001";
     }
 
     const result = await athDao.createComplaint(
@@ -1300,22 +1832,24 @@ exports.submitComplaint = async (req, res) => {
       parseInt(complaintCategoryId),
       complaint,
       imageUrls,
-      nextId
+      nextId,
     );
 
     return res.status(201).json({
       status: true,
-      message: 'Complaint submitted successfully.',
+      message: "Complaint submitted successfully.",
       complaintId: result.complainId,
     });
-
   } catch (error) {
-    console.error('Submit complaint error:', error);
+    console.error("Submit complaint error:", error);
     if (!res.headersSent) {
       return res.status(500).json({
         status: false,
-        message: 'Failed to submit complaint.',
-        error: process.env.NODE_ENV === 'development' ? error.message : 'Internal server error',
+        message: "Failed to submit complaint.",
+        error:
+          process.env.NODE_ENV === "development"
+            ? error.message
+            : "Internal server error",
       });
     }
   }
@@ -1328,7 +1862,7 @@ exports.getComplaintsByUserId = async (req, res) => {
     if (!userId || isNaN(parseInt(userId))) {
       return res.status(400).json({
         status: false,
-        message: 'Invalid or missing userId.',
+        message: "Invalid or missing userId.",
       });
     }
 
@@ -1336,10 +1870,10 @@ exports.getComplaintsByUserId = async (req, res) => {
 
     res.status(200).json(result);
   } catch (error) {
-    console.error('Error in getComplaintsByUserId:', error);
+    console.error("Error in getComplaintsByUserId:", error);
     res.status(500).json({
       status: false,
-      message: 'Error retrieving complaints.',
+      message: "Error retrieving complaints.",
       error: error.message || error,
     });
   }
@@ -1352,7 +1886,7 @@ exports.getCategoryEnglishByAppId = async (req, res) => {
     if (isNaN(appId)) {
       return res.status(400).json({
         status: false,
-        message: 'Invalid appId parameter.',
+        message: "Invalid appId parameter.",
       });
     }
 
@@ -1360,10 +1894,10 @@ exports.getCategoryEnglishByAppId = async (req, res) => {
 
     res.status(200).json(result);
   } catch (error) {
-    console.error('Error in getCategoryEnglishByAppId:', error);
+    console.error("Error in getCategoryEnglishByAppId:", error);
     res.status(500).json({
       status: false,
-      message: 'Error retrieving categories.',
+      message: "Error retrieving categories.",
       error: error.message || error,
     });
   }
@@ -1376,23 +1910,29 @@ exports.getCartInfo = async (req, res) => {
     const packageInfo = await athDao.getCartPackageInfoDao(userId);
     const items = await athDao.getCartAdditionalInfoDao(userId);
 
-    console.log('Fetching credit balance for userId:', userId);
+    console.log("Fetching credit balance for userId:", userId);
     const userRow = await athDao.getUserCreditBalanceDao(userId);
-    console.log('userRow result:', userRow);          // ← add this
-    console.log('creditBalance value:', userRow?.creditBalance);
+    console.log("userRow result:", userRow); // ← add this
+    console.log("creditBalance value:", userRow?.creditBalance);
 
     const cartObj = {
       price: (Number(packageInfo.price) || 0) + (Number(items.price) || 0),
       count: (Number(packageInfo.count) || 0) + (Number(items.count) || 0),
-      creditBalance: Number(userRow?.creditBalance) || 0,          // ← add
+      creditBalance: Number(userRow?.creditBalance) || 0, // ← add
     };
 
-    console.log('Cart info for userId', userId, ':', cartObj);
+    console.log("Cart info for userId", userId, ":", cartObj);
 
     res.status(200).json(cartObj);
   } catch (error) {
-    console.error('Error in getCartInfo:', error);
-    res.status(500).json({ status: false, message: 'Error retrieving cart info.', error: error.message });
+    console.error("Error in getCartInfo:", error);
+    res
+      .status(500)
+      .json({
+        status: false,
+        message: "Error retrieving cart info.",
+        error: error.message,
+      });
   }
 };
 
@@ -1507,10 +2047,10 @@ exports.sendOTPEmail = async (req, res) => {
       existingPhoneNumber,
     } = req.body;
 
-    const isUpdateFlow = isUpdate === true || isUpdate === 'true';
+    const isUpdateFlow = isUpdate === true || isUpdate === "true";
     // Only meaningful in the update flow: `email` is the NEW address being verified
     const isEmailChangeFlow =
-      isUpdateFlow && (isEmailChange === true || isEmailChange === 'true');
+      isUpdateFlow && (isEmailChange === true || isEmailChange === "true");
 
     if (!email || !phoneNumber || !phoneCode) {
       return res.status(400).json({
@@ -1528,19 +2068,24 @@ exports.sendOTPEmail = async (req, res) => {
     await athDao.saveEmailOtp(referenceId, email, otp, expiresAt);
 
     // ── 3. Build & send email ─────────────────────────────────────────────────
-    const logoPath = path.join(__dirname, '..', 'assets', 'email-template-img.png');
+    const logoPath = path.join(
+      __dirname,
+      "..",
+      "assets",
+      "email-template-img.png",
+    );
     const logoExists = fs.existsSync(logoPath);
 
     if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-      console.error('Email credentials not configured');
+      console.error("Email credentials not configured");
       return res.status(500).json({
         status: false,
-        message: 'Email service is not configured. Please contact support.',
+        message: "Email service is not configured. Please contact support.",
       });
     }
 
     const transporter = nodemailer.createTransport({
-      host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+      host: process.env.EMAIL_HOST || "smtp.gmail.com",
       port: parseInt(process.env.EMAIL_PORT) || 587,
       secure: false,
       auth: {
@@ -1551,66 +2096,84 @@ exports.sendOTPEmail = async (req, res) => {
     });
 
     const escapeHtml = (str) =>
-      String(str).replace(/[&<>"']/g, (c) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-      }[c]));
+      String(str).replace(
+        /[&<>"']/g,
+        (c) =>
+          ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[c],
+      );
 
     // ── Template content per flow ────────────────────────────────────────────
     // `lines` = the tight block of text above the OTP box (update flows only)
     let content;
     if (isEmailChangeFlow) {
       const lines = [
-        'We received a request to change the email address on your Polygon account.',
+        "We received a request to change the email address on your Polygon account.",
       ];
       if (existingEmail) {
         lines.push(`Existing email address: ${escapeHtml(existingEmail)}`);
       }
       lines.push(`New email address: ${escapeHtml(email)}`);
-      lines.push('To confirm this change, please use the following One-Time Password (OTP):');
+      lines.push(
+        "To confirm this change, please use the following One-Time Password (OTP):",
+      );
 
       content = {
-        subject: 'Verify Your New Email Address - Polygon',
-        heading: 'Verify Your New Email Address',
+        subject: "Verify Your New Email Address - Polygon",
+        heading: "Verify Your New Email Address",
         lines,
-        action: 'Enter this OTP on the verification page to confirm this change.',
+        action:
+          "Enter this OTP on the verification page to confirm this change.",
         ignore:
-          'If you did not request this, please ignore this email or contact our support team. Your account will not be changed.',
+          "If you did not request this, please ignore this email or contact our support team. Your account will not be changed.",
         text: `Your Polygon new email verification OTP is: ${otp}\nThis code is valid for 4 minutes.`,
       };
     } else if (isUpdateFlow) {
       const lines = [
-        'We received a request to change the mobile number on your Polygon account.',
+        "We received a request to change the mobile number on your Polygon account.",
       ];
       if (existingPhoneNumber) {
         lines.push(
-          `Existing mobile number: ${escapeHtml(existingPhoneCode || '')} ${escapeHtml(existingPhoneNumber)}`.replace(/\s+/g, ' ').trim(),
+          `Existing mobile number: ${escapeHtml(existingPhoneCode || "")} ${escapeHtml(existingPhoneNumber)}`
+            .replace(/\s+/g, " ")
+            .trim(),
         );
       }
-      lines.push(`New mobile number: ${escapeHtml(phoneCode)} ${escapeHtml(phoneNumber)}`);
-      lines.push('To confirm this change, please use the following One-Time Password (OTP):');
+      lines.push(
+        `New mobile number: ${escapeHtml(phoneCode)} ${escapeHtml(phoneNumber)}`,
+      );
+      lines.push(
+        "To confirm this change, please use the following One-Time Password (OTP):",
+      );
 
       content = {
-        subject: 'Verify Your New Mobile Number - Polygon',
-        heading: 'Verify Your New Mobile Number',
+        subject: "Verify Your New Mobile Number - Polygon",
+        heading: "Verify Your New Mobile Number",
         lines,
-        action: 'Enter this OTP on the verification page to confirm this change.',
+        action:
+          "Enter this OTP on the verification page to confirm this change.",
         ignore:
-          'If you did not request this, please ignore this email or contact our support team. Your account will not be changed.',
+          "If you did not request this, please ignore this email or contact our support team. Your account will not be changed.",
         text: `Your Polygon mobile number update OTP is: ${otp}\nThis code is valid for 4 minutes.`,
       };
     } else {
       // Registration: unchanged
       content = {
-        subject: 'Complete Your Polygon Registration',
-        heading: 'Complete Your Polygon Registration',
-        intro: 'Thank you for registering for Polygon.',
-        detail: '',
+        subject: "Complete Your Polygon Registration",
+        heading: "Complete Your Polygon Registration",
+        intro: "Thank you for registering for Polygon.",
+        detail: "",
         instruction:
-          'To verify your email address and complete your registration, please use the following One-Time Password (OTP):',
+          "To verify your email address and complete your registration, please use the following One-Time Password (OTP):",
         action:
-          'Enter this OTP on the verification page to activate your account.',
+          "Enter this OTP on the verification page to activate your account.",
         ignore:
-          'If you did not request this, please ignore this email or contact our support team.',
+          "If you did not request this, please ignore this email or contact our support team.",
         text: `Your Polygon OTP is: ${otp}\nThis code is valid for 4 minutes.`,
       };
     }
@@ -1639,11 +2202,12 @@ exports.sendOTPEmail = async (req, res) => {
                     <!-- ── Logo / Header ── -->
                     <tr>
                       <td style="padding: 30px 40px 20px; text-align: center;">
-                        ${logoExists
-        ? `<img src="cid:polygon_logo" alt="Polygon"
+                        ${
+                          logoExists
+                            ? `<img src="cid:polygon_logo" alt="Polygon"
                                     style="max-width: 180px; height: auto;" />`
-        : `<h2 style="margin:0; color:#FF7F00;">Polygon</h2>`
-      }
+                            : `<h2 style="margin:0; color:#FF7F00;">Polygon</h2>`
+                        }
                       </td>
                     </tr>
 
@@ -1674,12 +2238,13 @@ exports.sendOTPEmail = async (req, res) => {
                         <p style="margin: 0 0 12px; font-size: 14px; color: #02072C;">
                           ${content.intro}
                         </p>
-                        ${content.detail
-        ? `<p style="margin: 0 0 12px; font-size: 14px; color: #02072C;">
+                        ${
+                          content.detail
+                            ? `<p style="margin: 0 0 12px; font-size: 14px; color: #02072C;">
                           ${content.detail}
                         </p>`
-        : ''
-      }
+                            : ""
+                        }
                         <p style="margin: 0 0 20px; font-size: 14px; color: #02072C;">
                           ${content.instruction}
                         </p>
@@ -1767,11 +2332,12 @@ exports.sendOTPEmail = async (req, res) => {
                     <!-- Logo -->
                     <tr>
                       <td style="padding: 36px 40px 0; text-align: center;">
-                        ${logoExists
-        ? `<img src="cid:polygon_logo" alt="Polygon"
+                        ${
+                          logoExists
+                            ? `<img src="cid:polygon_logo" alt="Polygon"
                                     style="max-width: 130px; height: auto;" />`
-        : `<h2 style="margin:0; color:#FF7F00;">Polygon</h2>`
-      }
+                            : `<h2 style="margin:0; color:#FF7F00;">Polygon</h2>`
+                        }
                       </td>
                     </tr>
 
@@ -1800,7 +2366,7 @@ exports.sendOTPEmail = async (req, res) => {
 
                         <p style="margin: 0 0 6px; font-size: 15px; line-height: 28px;
                                   color: #02072C;">
-                          ${content.lines.join('<br>')}
+                          ${content.lines.join("<br>")}
                         </p>
 
                         <!-- OTP box -->
@@ -1859,7 +2425,7 @@ exports.sendOTPEmail = async (req, res) => {
 
     const mailOptions = {
       from: {
-        name: 'Polygon',
+        name: "Polygon",
         address: process.env.EMAIL_FROM || process.env.EMAIL_USER,
       },
       to: email, // new email when isEmailChange, otherwise the account email
@@ -1871,16 +2437,16 @@ exports.sendOTPEmail = async (req, res) => {
     if (logoExists) {
       mailOptions.attachments = [
         {
-          filename: 'polygon-logo.png',
+          filename: "polygon-logo.png",
           path: logoPath,
-          cid: 'polygon_logo',
+          cid: "polygon_logo",
         },
       ];
     }
 
     await transporter.sendMail(mailOptions);
     console.log(
-      `OTP email sent to ${email} (${isEmailChangeFlow ? 'email-change' : isUpdateFlow ? 'update' : 'registration'} flow)`,
+      `OTP email sent to ${email} (${isEmailChangeFlow ? "email-change" : isUpdateFlow ? "update" : "registration"} flow)`,
     );
 
     return res.status(200).json({
@@ -1888,15 +2454,14 @@ exports.sendOTPEmail = async (req, res) => {
       referenceId,
       expiresIn: 240,
       expiresAt: expiresAt.toISOString(),
-      message: 'OTP sent to email successfully.',
+      message: "OTP sent to email successfully.",
     });
-
   } catch (err) {
-    console.error('sendOTPEmail error:', err);
+    console.error("sendOTPEmail error:", err);
     return res.status(500).json({
       status: false,
-      message: 'Failed to send OTP email. Please try again.',
-      error: process.env.NODE_ENV === 'development' ? err.message : undefined,
+      message: "Failed to send OTP email. Please try again.",
+      error: process.env.NODE_ENV === "development" ? err.message : undefined,
     });
   }
 };
@@ -1906,33 +2471,47 @@ exports.verifyOTPEmail = async (req, res) => {
     const { code, referenceId } = req.body;
 
     if (!code || !referenceId) {
-      return res.status(400).json({ statusCode: '1001', message: 'code and referenceId are required.' });
+      return res
+        .status(400)
+        .json({
+          statusCode: "1001",
+          message: "code and referenceId are required.",
+        });
     }
 
     const record = await athDao.getEmailOtp(referenceId);
 
     if (!record) {
       // referenceId not found → invalid
-      return res.status(200).json({ statusCode: '1001', message: 'Invalid OTP.' });
+      return res
+        .status(200)
+        .json({ statusCode: "1001", message: "Invalid OTP." });
     }
 
     if (new Date() > new Date(record.expiresAt)) {
       // Expired
       await athDao.deleteEmailOtp(referenceId);
-      return res.status(200).json({ statusCode: '1002', message: 'OTP has expired.' });
+      return res
+        .status(200)
+        .json({ statusCode: "1002", message: "OTP has expired." });
     }
 
     if (record.otp !== code) {
-      return res.status(200).json({ statusCode: '1001', message: 'Incorrect OTP.' });
+      return res
+        .status(200)
+        .json({ statusCode: "1001", message: "Incorrect OTP." });
     }
 
     // ✅ Valid — delete so it can't be reused
     await athDao.deleteEmailOtp(referenceId);
-    return res.status(200).json({ statusCode: '1000', message: 'OTP verified successfully.' });
-
+    return res
+      .status(200)
+      .json({ statusCode: "1000", message: "OTP verified successfully." });
   } catch (err) {
-    console.error('verifyOTPEmail error:', err);
-    return res.status(500).json({ statusCode: '9999', message: 'Server error.' });
+    console.error("verifyOTPEmail error:", err);
+    return res
+      .status(500)
+      .json({ statusCode: "9999", message: "Server error." });
   }
 };
 
@@ -1973,14 +2552,16 @@ exports.updateCreditBalance = async (req, res) => {
 
 exports.updatePasswordByNic = async (req, res) => {
   try {
-    const { nicNumber, password } = await ValidateSchema.updatePasswordByNicSchema.validateAsync(req.body);
+    const { nicNumber, password } =
+      await ValidateSchema.updatePasswordByNicSchema.validateAsync(req.body);
 
     const existingUser = await athDao.getUserByNic(nicNumber);
 
     if (!existingUser) {
       return res.status(404).json({
         status: false,
-        message: "This NIC/Passport ID is not registered. Please check the NIC/Passport ID  and try again",
+        message:
+          "This NIC/Passport ID is not registered. Please check the NIC/Passport ID  and try again",
       });
     }
 
@@ -2009,7 +2590,6 @@ exports.updatePasswordByNic = async (req, res) => {
     });
   }
 };
-
 
 exports.getDeleteAccountEligibility = async (req, res) => {
   try {
@@ -2060,5 +2640,73 @@ exports.deleteAccount = async (req, res) => {
     return res
       .status(500)
       .json({ status: false, message: "Failed to delete account." });
+  }
+};
+
+// authController.js
+exports.verifyResetEmailOtp = async (req, res) => {
+  const { email, otp } = req.body;
+
+  if (!email || !otp) {
+    return res
+      .status(400)
+      .json({ statusCode: "1001", message: "Email and OTP are required." });
+  }
+
+  try {
+    const user = await athDao.getUserByEmail(email);
+    if (!user) {
+      return res
+        .status(200)
+        .json({ statusCode: "1001", message: "Invalid OTP." });
+    }
+
+    const tokenRow = await athDao.getResetTokenByUserId(user.id);
+    if (!tokenRow) {
+      return res
+        .status(200)
+        .json({
+          statusCode: "1002",
+          message: "OTP not found. Please request a new one.",
+        });
+    }
+
+    if (new Date(tokenRow.resetPasswordExpires).getTime() < Date.now()) {
+      return res
+        .status(200)
+        .json({
+          statusCode: "1003",
+          message: "OTP has expired. Please request a new one.",
+        });
+    }
+
+    const hashedInput = crypto.createHash("sha256").update(otp).digest("hex");
+    if (hashedInput !== tokenRow.resetPasswordToken) {
+      return res
+        .status(200)
+        .json({ statusCode: "1001", message: "Invalid OTP." });
+    }
+
+    // Verified — clear the token so it can't be reused
+    await athDao.deleteResetTokenByUserId(user.id);
+
+    const resetKey = encryptPayload(
+      { purpose: "fp_reset", userId: user.id },
+      10 * 60 * 1000,
+    );
+    return res.status(200).json({
+      statusCode: "1000",
+      message: "OTP verified successfully.",
+      resetKey,
+    });
+
+    return res
+      .status(200)
+      .json({ statusCode: "1000", message: "OTP verified successfully." });
+  } catch (err) {
+    console.error("verifyResetOtp error:", err);
+    return res
+      .status(500)
+      .json({ statusCode: "9999", message: "Something went wrong." });
   }
 };
