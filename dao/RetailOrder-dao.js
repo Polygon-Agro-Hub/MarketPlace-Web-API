@@ -1721,7 +1721,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       scheduledDate: order.scheduleDate,
       scheduledTime: order.sheduleTime,
       receiver: {
-        name: [order.title, order.fullName].filter(Boolean).join(" "),
+        name: [order.title, order.fullName].filter(Boolean).join(". "),
         phones: [
           formatPhone(order.phonecode1, order.phone1),
           formatPhone(order.phonecode2, order.phone2),
