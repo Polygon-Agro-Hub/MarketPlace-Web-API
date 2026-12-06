@@ -1642,18 +1642,21 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
   // ✅ Include serviceFee in currentSubtotal (Math fix)
   const currentSubtotal = round2(packagesTotal + alaCarteTotal + deliveryFee + serviceFee);
 
-  const packagePriceAdjustment = Math.max(
-    packages.length
-      ? round2(toNum(order.originalAmount) - currentSubtotal)
-      : 0,
-    0
-  );
-  const discount = round2(itemDiscountTotal + packagePriceAdjustment);
-
   const total = Math.max(
     round2(packagesTotal + alaCarteTotal - itemDiscountTotal - couponDiscount + deliveryFee + serviceFee),
     0
   );
+
+  const creditPaidForCheck = round2(toNum(order.creditPaid));
+  const creditAppliedForCheck = round2(Math.min(creditPaidForCheck, total));
+  const isFullyCreditOrder =
+    creditAppliedForCheck > 0 && total - creditAppliedForCheck <= 0.01;
+
+  const packagePriceAdjustment =
+    !isFullyCreditOrder && packages.length
+      ? Math.max(round2(toNum(order.originalAmount) - currentSubtotal), 0)
+      : 0;
+  const discount = round2(itemDiscountTotal + packagePriceAdjustment);
 
   // ---------- 5. Already paid + payment type ----------
   const method = (order.paymentMethod || "").toLowerCase();
