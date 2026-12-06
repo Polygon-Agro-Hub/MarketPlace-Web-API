@@ -39,6 +39,8 @@ router.post(
     RetailOrderEp.checkCouponAvalability
 );
 
+router.get("/available-coupons", authMiddleware, RetailOrderEp.getAvailableCoupons);
+
 router.get("/order-confirmation/:processedOrderId", authMiddleware, RetailOrderEp.getOrderConfirmation);
 router.get("/pending-confirmation", authMiddleware, RetailOrderEp.getPendingConfirmationOrder);
 router.post(
