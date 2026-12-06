@@ -557,6 +557,7 @@ exports.getUserCart = async (req, res) => {
             id: row.marketplaceItemId,
             name: row.name,
             quantity: parseFloat(row.quantity) || 0,
+            isEnable: row.isEnable,
           });
         });
 
