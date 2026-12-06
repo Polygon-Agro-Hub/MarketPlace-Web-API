@@ -1496,6 +1496,7 @@ const getUserUsedCouponIdsDao = async (userId) => {
 };
 
 const CONFIRM_BEFORE_LABEL = "6:00 PM";
+const DASH_RETAIL_SERVICE_FEE = 180;
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
@@ -1636,7 +1637,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
 
   let serviceFee = 0;
   if (isDashOrder) {
-    serviceFee = isWholesale ? 0 : 180; // Dash Retail = 180, Dash Wholesale = 0
+    serviceFee = isWholesale ? 0 : DASH_RETAIL_SERVICE_FEE; // Dash Retail = 180, Dash Wholesale = 0
   }
 
   // ✅ Include serviceFee in currentSubtotal (Math fix)
@@ -2036,8 +2037,20 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
   const couponDiscount = row.isCoupon && !isFreeDelivery ? round2(toNum(row.couponValue)) : 0;
 
+  // Dash retail orders carry a service fee that must stay in the stored total
+  const [feeRows] = await conn.query(
+    `SELECT o.orderApp, mu.buyerType
+     FROM orders o
+     LEFT JOIN marketplaceusers mu ON mu.id = o.userId
+     WHERE o.id = ?`,
+    [orderId]
+  );
+  const isDashOrder = String(feeRows[0]?.orderApp || "").trim().toLowerCase() === "dash";
+  const isWholesale = String(feeRows[0]?.buyerType || "").trim().toLowerCase() === "wholesale";
+  const serviceFee = isDashOrder && !isWholesale ? DASH_RETAIL_SERVICE_FEE : 0;
+
   const total = Math.max(
-    round2(packagesTotal + toNum(sumRows[0].normalTotal) + deliveryFee - couponDiscount),
+    round2(packagesTotal + toNum(sumRows[0].normalTotal) + deliveryFee + serviceFee - couponDiscount),
     0
   );
   const discount = round2(toNum(sumRows[0].discountTotal));
@@ -2133,12 +2146,16 @@ const handleConfirmationPaymentSuccess = async ({ reference, transactionId, amou
   const creditApplied = parseFloat(match[2]);
 
   const [rows] = await collectionofficer.promise().query(
-    `SELECT o.userId FROM processorders po INNER JOIN orders o ON o.id = po.orderId WHERE po.id = ?`,
+    `SELECT o.userId, mu.buyerType
+     FROM processorders po
+     INNER JOIN orders o ON o.id = po.orderId
+     LEFT JOIN marketplaceusers mu ON mu.id = o.userId
+     WHERE po.id = ?`,
     [processOrderId]
   );
   if (!rows.length) throw codedError("NOT_FOUND", "Order not found");
 
-  const data = await getOrderConfirmationDao(processOrderId, rows[0].userId);
+  const data = await getOrderConfirmationDao(processOrderId, rows[0].userId, rows[0].buyerType);
   if (!data) throw codedError("NOT_FOUND", "Order not found");
 
   return confirmAfterCardPaymentDao({
