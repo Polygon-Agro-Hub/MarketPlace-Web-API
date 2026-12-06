@@ -218,7 +218,7 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal
+        SELECT mp.id, mp.displayName, mp.description, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal
         FROM marketplacepackages mp
         LEFT JOIN definepackage dp ON mp.id = dp.packageId
         WHERE mp.status = 'Enabled' 
@@ -233,7 +233,7 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.image
+    GROUP BY mp.id, mp.displayName, mp.description, mp.image
     ORDER BY mp.displayName ASC`;
 
     collectionofficer.query(sql, params, (err, results) => {
