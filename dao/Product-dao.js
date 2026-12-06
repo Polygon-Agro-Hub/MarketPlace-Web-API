@@ -785,17 +785,28 @@ exports.getPackageMarketplaceItemsDao = (packageId) => {
   return new Promise((resolve, reject) => {
     const sql = `
       SELECT
-        dpi.productType AS productTypeId,
-        mi.id           AS marketplaceItemId,
-        mi.displayName  AS name,
-        dpi.qty         AS quantity
-      FROM definepackage dp
-      JOIN definepackageitems dpi ON dpi.definePackageId = dp.id
-      JOIN marketplaceitems mi    ON mi.id = dpi.productId
-      WHERE dp.packageId = ?
-      ORDER BY dpi.productType, mi.displayName
+        packageTypes.productTypeId,
+        mi.id AS marketplaceItemId,
+        mi.displayName AS name,
+        COALESCE(
+          MAX(CASE WHEN dp.packageId = ? THEN dpi.qty END),
+          MAX(dpi.qty),
+          0
+        ) AS quantity,
+        mi.isEnable AS isEnable
+      FROM (
+        SELECT DISTINCT dpi.productType AS productTypeId
+        FROM definepackage dp
+        JOIN definepackageitems dpi ON dpi.definePackageId = dp.id
+        WHERE dp.packageId = ?
+      ) packageTypes
+      JOIN definepackageitems dpi ON dpi.productType = packageTypes.productTypeId
+      JOIN definepackage dp       ON dp.id = dpi.definePackageId
+      JOIN marketplaceitems mi   ON mi.id = dpi.productId
+      GROUP BY packageTypes.productTypeId, mi.id, mi.displayName, mi.isEnable
+      ORDER BY packageTypes.productTypeId, mi.displayName ASC
     `;
-    collectionofficer.query(sql, [packageId], (err, results) => {
+    collectionofficer.query(sql, [packageId, packageId], (err, results) => {
       if (err) return reject(err);
       resolve(results);
     });
