@@ -140,6 +140,54 @@ exports.validateCart = (cartId, userId) => {
   });
 };
 
+const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+// Real delivery charge for a city (same fallback as the retail DAO)
+exports.getCityDeliveryCharge = async (queryable, city) => {
+  try {
+    const rows = await runQuery(
+      queryable,
+      `SELECT charge FROM deliverycharge WHERE LOWER(city) = LOWER(?) LIMIT 1`,
+      [String(city || "").trim()]
+    );
+    return rows.length ? parseFloat(rows[0].charge) || 50 : 50;
+  } catch {
+    return 50;
+  }
+};
+
+// Amounts for the paying (first) order and for every later recurring order.
+exports.buildRecurringRowAmounts = async (queryable, {
+  grandTotal, discountAmount, deliveryCharge,
+  couponInfo, couponValue, deliveryMethod, cityName, isRecurring,
+}) => {
+  const gt = parseFloat(grandTotal) || 0;
+  const disc = parseFloat(discountAmount) || 0;   // à la carte discount only
+  const dc = parseFloat(deliveryCharge) || 0;
+
+  const isFree = !!couponInfo && couponInfo.type === "Free Delivery";
+  const couponAmt = couponInfo && !isFree ? (parseFloat(couponValue) || 0) : 0;
+  const restored =
+    isRecurring && isFree && deliveryMethod === "home"
+      ? await exports.getCityDeliveryCharge(queryable, cityName)
+      : 0;
+
+  return {
+    first: {
+      total: r2(gt + disc),
+      fullTotal: r2(gt),
+      discount: r2(disc),
+      deliveryCharge: r2(dc),
+    },
+    later: {
+      total: r2(gt + disc + couponAmt + restored),
+      fullTotal: r2(gt + couponAmt + restored),
+      discount: r2(disc),
+      deliveryCharge: r2(restored > 0 ? restored : dc),
+    },
+  };
+};
+
 exports.createOrderWithTransaction = (connection, orderData) => {
   return new Promise((resolve, reject) => {
     const {
