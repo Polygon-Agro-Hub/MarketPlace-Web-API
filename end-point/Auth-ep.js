@@ -1493,11 +1493,15 @@ exports.getprofile = async (req, res) => {
 
     // Insert new user into the database
     const newUser = await athDao.getUserProfileDao(userId);
+    const isAvalabaleChange = await athDao.checkDeleverOrders(userId);
+    console.log("User profile retrieved:", isAvalabaleChange);
+
 
     res.status(200).json({
       status: true,
 
       data: newUser,
+      isAvalabaleChange: isAvalabaleChange,
     });
   } catch (err) {
     console.error("Error during signup:", err);

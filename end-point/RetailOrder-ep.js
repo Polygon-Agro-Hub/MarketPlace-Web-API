@@ -370,8 +370,6 @@ exports.checkCouponAvalability = async (req, res) => {
     const { coupon, deliveryMethod } =
       await ValidateSchema.couponValidationSchema.validateAsync(req.body);
 
-    console.log('coupon details', req.body);
-
     let discount = 0;
 
     const formatPrice = (price) =>
@@ -390,11 +388,8 @@ exports.checkCouponAvalability = async (req, res) => {
       res.status(status).json({ status: false, message, discount, ...extra });
 
     const couponData = await RetailOrderDao.getCouponDetailsDao(coupon);
-    console.log("Coupon data:", couponData);
 
-    if (!couponData) {
-      return fail(404, "Coupon not found.");
-    }
+    if (!couponData) return fail(404, "Coupon not found.");
 
     if (couponData.status === 'Disabled') {
       return fail(400, "This coupon isn't available right now.");
@@ -407,7 +402,6 @@ exports.checkCouponAvalability = async (req, res) => {
       return fail(400, "Delivery-free coupons cannot be applied to In-store Pickup orders.");
     }
 
-    // Date checks: day strings compared in the business timezone
     const today = getLocalDateString(BUSINESS_TZ);
     if (couponData.startDay && today < couponData.startDay) {
       return fail(400, `This coupon will be valid from ${formatDay(couponData.startDay)}`);
@@ -423,31 +417,22 @@ exports.checkCouponAvalability = async (req, res) => {
     const packageCount = Number(cartPackage.count) || 0;
     const itemsPrice = parseFloat(items.price) || 0;
     const cartTotal = packagePrice + itemsPrice;
-    console.log({ packagePrice, packageCount, itemsPrice, cartTotal });
 
-    // "Applicable To" rule
     const isPackageOnly = couponData.applicatedTo === 'Package Only';
-
     if (isPackageOnly && packageCount <= 0) {
       return fail(400, "Valid only for orders containing at least one package.");
     }
-
     const applicableAmount = isPackageOnly ? packagePrice : cartTotal;
 
-    // Promo / Voucher usage rules
     const usage = await RetailOrderDao.getCouponUsageDao(couponData.id, userId);
 
     if (couponData.category === 'Promos') {
-      if (usage.userUsed > 0) {
-        return fail(400, "You have already used this promo coupon.");
-      }
+      if (usage.userUsed > 0) return fail(400, "You have already used this promo coupon.");
     } else if (couponData.category === 'Vouchers') {
       if ((Number(couponData.usedCount) || 0) >= (Number(couponData.allowCount) || 0)) {
         return fail(400, "The coupon has already reached its maximum number of uses.");
       }
-      if (usage.userUsed > 0) {
-        return fail(400, "You have already redeemed this voucher.");
-      }
+      if (usage.userUsed > 0) return fail(400, "You have already redeemed this voucher.");
     }
 
     const isPercentage = couponData.type === 'Percentage';
@@ -457,8 +442,6 @@ exports.checkCouponAvalability = async (req, res) => {
       return fail(400, "Invalid coupon type.");
     }
 
-    // Minimum purchase, measured on the WHOLE cart (packages + products),
-    // even for Package Only coupons. Only the discount itself is limited to the package amount.
     if (Number(couponData.checkLimit) === 1 && cartTotal < Number(couponData.priceLimit)) {
       return fail(
         400,
@@ -480,22 +463,18 @@ exports.checkCouponAvalability = async (req, res) => {
         );
       }
       discount = fixDiscount;
-    } else {
-      discount = 0;
     }
 
     return res.status(200).json({
       status: true,
       message: "Coupon is valid.",
       discount: formatPrice(discount),
-      type: couponData.type
+      type: couponData.type,
+      percentage: isPercentage ? Number(couponData.percentage) || 0 : null,
     });
   } catch (err) {
     console.error("Error checking coupon availability:", err);
-    return res.status(500).json({
-      status: false,
-      message: "Invalid coupon code",
-    });
+    return res.status(500).json({ status: false, message: "Invalid coupon code" });
   }
 };
 exports.getSavedAddresses = async (req, res) => {
@@ -533,6 +512,68 @@ exports.getSavedAddresses = async (req, res) => {
       hasAddress: false,
       error: error.message,
     });
+  }
+};
+
+exports.getAvailableCoupons = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const deliveryMethod = String(req.query.deliveryMethod || 'home').toLowerCase();
+
+    const today = getLocalDateString(BUSINESS_TZ);
+
+    const [promos, usedIds, cartPackage, items] = await Promise.all([
+      RetailOrderDao.getAvailablePromosDao(today),
+      RetailOrderDao.getUserUsedCouponIdsDao(userId),
+      athDao.getCartPackageInfoDao(userId),
+      athDao.getCartAdditionalInfoDao(userId),
+    ]);
+
+    const packagePrice = parseFloat(cartPackage.price) || 0;
+    const packageCount = Number(cartPackage.count) || 0;
+    const cartTotal = packagePrice + (parseFloat(items.price) || 0);
+    const usedSet = new Set(usedIds);
+
+    const money = (n) =>
+      Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+
+    const coupons = promos
+      .filter((c) => {
+        if (usedSet.has(c.id)) return false;
+
+        const isFreeDelivery = c.type === 'Free Delivery' || c.type === 'Free Delivary';
+        if (isFreeDelivery && deliveryMethod === 'pickup') return false;
+
+        if (c.applicatedTo === 'Package Only' && packageCount <= 0) return false;
+
+        if (Number(c.checkLimit) === 1 && cartTotal < Number(c.priceLimit)) return false;
+
+        if (c.type === 'Fixed Amount') {
+          const base = c.applicatedTo === 'Package Only' ? packagePrice : cartTotal;
+          if ((Number(c.fixDiscount) || 0) >= base) return false;
+        }
+        return true;
+      })
+      .map((c) => {
+        const isFreeDelivery = c.type === 'Free Delivery' || c.type === 'Free Delivary';
+        let label = '';
+        if (c.type === 'Percentage') label = `${Number(c.percentage) || 0}% OFF`;
+        else if (c.type === 'Fixed Amount') label = `Rs. ${money(c.fixDiscount)} OFF`;
+        else if (isFreeDelivery) label = 'Free Delivery';
+
+        return {
+          code: c.code,
+          type: isFreeDelivery ? 'Free Delivery' : c.type,
+          label,
+          percentage: c.type === 'Percentage' ? Number(c.percentage) || 0 : null,
+          endDay: c.endDay || null,
+        };
+      });
+
+    return res.status(200).json({ status: true, data: coupons });
+  } catch (err) {
+    console.error("Error fetching available coupons:", err);
+    return res.status(500).json({ status: false, message: "Failed to load coupons." });
   }
 };
 

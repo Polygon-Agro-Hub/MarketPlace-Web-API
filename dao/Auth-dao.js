@@ -2213,3 +2213,20 @@ exports.deleteResetTokenByUserId = (userId) =>
       (err) => (err ? reject(err) : resolve()),
     );
   });
+
+  exports.checkDeleverOrders = (id) => {
+  return new Promise((resolve, reject) => {
+    const sql =
+      `SELECT COUNT(*) AS count
+        FROM processorders p
+        JOIN orders o ON o.id = p.orderId
+        WHERE o.userId = ? AND p.status = 'Delivered'`;
+    collectionofficer.query(sql, [id], (err, results) => {
+      if (err) {
+        reject(err);
+      } else {
+        resolve(results[0].count > 0 ? true : false);
+      }
+    });
+  });
+};
