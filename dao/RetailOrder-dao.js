@@ -791,15 +791,19 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         p.sheduleDate AS scheduleDate, 
         p.status AS processStatus,
         p.discount AS discount,
-        p.invNo AS invoiceNo,  
-        CASE 
+        p.fullTotal,
+        p.deliveryCharge,
+        p.invNo AS invoiceNo,
+        COALESCE(c.fixDiscount, 0) AS couponDiscount,
+        CASE
           WHEN o.delivaryMethod = 'PICKUP' THEN 'PICKUP'
           WHEN o.delivaryMethod = 'DELIVERY' THEN 'DELIVERY'
           ELSE 'UNKNOWN'
         END AS deliveryType
       FROM orders o
       LEFT JOIN processorders p ON o.id = p.orderId
-      
+      LEFT JOIN coupon c ON c.id = p.couponId
+
       WHERE p.id = ? AND o.userId = ?
     `;
 
