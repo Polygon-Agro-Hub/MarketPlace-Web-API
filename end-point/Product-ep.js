@@ -121,6 +121,15 @@ exports.packageAddToCart = async (req, res) => {
     const { id, qty = 1 } = req.body;
 
     const packageId = id;
+    const addQty = Number(qty);
+
+    // Reject missing ids, non-integers, zero and negative quantities
+    if (!packageId || !Number.isInteger(addQty) || addQty < 1) {
+      return res.status(400).json({
+        status: false,
+        message: "Invalid package or quantity",
+      });
+    }
 
     // Returns the cart id (existing or newly created)
     const cartId = await ProductDao.getOrCreateCartDao(userId, buyerType);
@@ -136,7 +145,7 @@ exports.packageAddToCart = async (req, res) => {
     const existingPackage = await ProductDao.checkPackageInCartDao(cartId, packageId);
 
     if (existingPackage.length > 0) {
-      const newQty = existingPackage[0].qty + qty;
+      const newQty = (Number(existingPackage[0].qty) || 0) + addQty;
       const updateResult = await ProductDao.updatePackageQtyInCartDao(cartId, packageId, newQty);
 
       if (updateResult.affectedRows === 0) {
@@ -153,7 +162,7 @@ exports.packageAddToCart = async (req, res) => {
       });
     }
 
-    const result = await ProductDao.addPackageToCartDao(cartId, packageId, qty);
+    const result = await ProductDao.addPackageToCartDao(cartId, packageId, addQty);
 
     if (result.affectedRows === 0) {
       return res.status(500).json({
@@ -165,7 +174,7 @@ exports.packageAddToCart = async (req, res) => {
     return res.status(201).json({
       status: true,
       message: "Package added to cart successfully",
-      data: { cartId, packageId, qty },
+      data: { cartId, packageId, qty: addQty },
     });
   } catch (err) {
     console.error("Error adding package to cart:", err);
@@ -177,6 +186,47 @@ exports.packageAddToCart = async (req, res) => {
   }
 };
 
+exports.packageDecrementFromCart = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { id: packageId } = req.body;
+
+    if (!packageId) {
+      return res.status(400).json({ status: false, message: "Package id is required" });
+    }
+
+    const carts = await ProductDao.getUserCartIdDao(userId);
+    const cartId = carts[0]?.id;
+    if (!cartId) {
+      return res.status(404).json({ status: false, message: "Cart not found" });
+    }
+
+    const rows = await ProductDao.getCartPackageDao(cartId, packageId);
+    if (rows.length === 0) {
+      return res.status(404).json({ status: false, message: "Package not in cart" });
+    }
+
+    const currentQty = Number(rows[0].qty) || 0;
+    if (currentQty <= 1) {
+      // matches your UI: the minus is greyed out at 1, removal goes through the trash icon
+      return res.status(400).json({
+        status: false,
+        message: "Minimum quantity is 1. Remove the package instead.",
+      });
+    }
+
+    await ProductDao.decrementCartPackageQtyDao(cartId, packageId);
+
+    return res.status(200).json({
+      status: true,
+      message: "Package quantity decreased",
+      data: { cartId, packageId, qty: currentQty - 1 },
+    });
+  } catch (err) {
+    console.error("Error decreasing package qty:", err);
+    return res.status(500).json({ status: false, message: "Failed to update package quantity" });
+  }
+};
 exports.productAddToCart = async (req, res) => {
   try {
     const { userId, buyerType } = req.user;

@@ -1463,6 +1463,42 @@ const getCouponUsageDao = (couponId, userId) => {
   });
 };
 
+
+const getAvailablePromosDao = async (today) => {
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT id, code, type, percentage, fixDiscount, applicatedTo, checkLimit, priceLimit,
+            DATE_FORMAT(endDate, '%Y-%m-%d') AS endDay
+       FROM coupon
+      WHERE category = 'Promos'
+        AND code IS NOT NULL
+        AND COALESCE(status, '') <> 'Disabled'
+        AND (startDate IS NULL OR DATE(startDate) <= ?)
+        AND (endDate   IS NULL OR DATE(endDate)   >= ?)
+      ORDER BY createdAt DESC
+      LIMIT 20`,
+    [today, today]
+  );
+  return rows;
+};
+
+// Coupon ids this user already used (same id OR same email, like getCouponUsageDao)
+const getUserUsedCouponIdsDao = async (userId) => {
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT DISTINCT po.couponId
+       FROM processorders po
+       JOIN orders o ON o.id = po.orderId
+       JOIN marketplaceusers u ON u.id = o.userId
+      WHERE po.couponId IS NOT NULL
+        AND (
+          u.id = ?
+          OR (u.email IS NOT NULL
+              AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
+        )`,
+    [userId, userId]
+  );
+  return rows.map((r) => r.couponId);
+};
+
 const CONFIRM_BEFORE_LABEL = "6:00 PM";
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -2220,5 +2256,7 @@ module.exports = {
   saveUpdatedOrderPrices,
   getOrderComplaintDao,
   getComplaintImagesDao,
-  getCouponUsageDao
+  getCouponUsageDao,
+  getAvailablePromosDao,
+  getUserUsedCouponIdsDao,
 };
