@@ -121,6 +121,15 @@ exports.packageAddToCart = async (req, res) => {
     const { id, qty = 1 } = req.body;
 
     const packageId = id;
+    const addQty = Number(qty);
+
+    // Reject missing ids, non-integers, zero and negative quantities
+    if (!packageId || !Number.isInteger(addQty) || addQty < 1) {
+      return res.status(400).json({
+        status: false,
+        message: "Invalid package or quantity",
+      });
+    }
 
     // Returns the cart id (existing or newly created)
     const cartId = await ProductDao.getOrCreateCartDao(userId, buyerType);
@@ -136,7 +145,7 @@ exports.packageAddToCart = async (req, res) => {
     const existingPackage = await ProductDao.checkPackageInCartDao(cartId, packageId);
 
     if (existingPackage.length > 0) {
-      const newQty = existingPackage[0].qty + qty;
+      const newQty = (Number(existingPackage[0].qty) || 0) + addQty;
       const updateResult = await ProductDao.updatePackageQtyInCartDao(cartId, packageId, newQty);
 
       if (updateResult.affectedRows === 0) {
@@ -153,7 +162,7 @@ exports.packageAddToCart = async (req, res) => {
       });
     }
 
-    const result = await ProductDao.addPackageToCartDao(cartId, packageId, qty);
+    const result = await ProductDao.addPackageToCartDao(cartId, packageId, addQty);
 
     if (result.affectedRows === 0) {
       return res.status(500).json({
@@ -165,7 +174,7 @@ exports.packageAddToCart = async (req, res) => {
     return res.status(201).json({
       status: true,
       message: "Package added to cart successfully",
-      data: { cartId, packageId, qty },
+      data: { cartId, packageId, qty: addQty },
     });
   } catch (err) {
     console.error("Error adding package to cart:", err);
@@ -177,6 +186,47 @@ exports.packageAddToCart = async (req, res) => {
   }
 };
 
+exports.packageDecrementFromCart = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { id: packageId } = req.body;
+
+    if (!packageId) {
+      return res.status(400).json({ status: false, message: "Package id is required" });
+    }
+
+    const carts = await ProductDao.getUserCartIdDao(userId);
+    const cartId = carts[0]?.id;
+    if (!cartId) {
+      return res.status(404).json({ status: false, message: "Cart not found" });
+    }
+
+    const rows = await ProductDao.getCartPackageDao(cartId, packageId);
+    if (rows.length === 0) {
+      return res.status(404).json({ status: false, message: "Package not in cart" });
+    }
+
+    const currentQty = Number(rows[0].qty) || 0;
+    if (currentQty <= 1) {
+      // matches your UI: the minus is greyed out at 1, removal goes through the trash icon
+      return res.status(400).json({
+        status: false,
+        message: "Minimum quantity is 1. Remove the package instead.",
+      });
+    }
+
+    await ProductDao.decrementCartPackageQtyDao(cartId, packageId);
+
+    return res.status(200).json({
+      status: true,
+      message: "Package quantity decreased",
+      data: { cartId, packageId, qty: currentQty - 1 },
+    });
+  } catch (err) {
+    console.error("Error decreasing package qty:", err);
+    return res.status(500).json({ status: false, message: "Failed to update package quantity" });
+  }
+};
 exports.productAddToCart = async (req, res) => {
   try {
     const { userId, buyerType } = req.user;
@@ -507,6 +557,7 @@ exports.getUserCart = async (req, res) => {
             id: row.marketplaceItemId,
             name: row.name,
             quantity: parseFloat(row.quantity) || 0,
+            isEnable: row.isEnable,
           });
         });
 
@@ -917,20 +968,51 @@ exports.bulkRemoveCartProducts = async (req, res) => {
   }
 };
 
+// Frontend tab label -> category values stored in cropgroup.category
+const TAB_CATEGORIES = {
+  "Vegetables & Mushrooms": ["Vegetables", "Mushrooms"],
+  "Fruits": ["Fruit"],
+  "Cereals & Legumes": ["Cereals", "Legumes"],
+  "Spices": ["Spices"],
+};
+
 exports.getSuggestedItemsForNewUser = async (req, res) => {
   try {
     const { userId } = req.user;
+    const { category } = req.query; // tab label, e.g. "Vegetables & Mushrooms"
 
-    // Log userId for debugging
-    console.log('Fetching suggestions for userId:', userId);
+    console.log('Fetching suggestions for userId:', userId, 'category:', category);
 
-    // Check if the user is a first time user
-    const suggestions = await ProductDao.getSuggestedItemsForNewUserDao(userId);
+    const isAll = !category || category === "All Produce";
+    let categories = [];
+
+    if (!isAll) {
+      categories = TAB_CATEGORIES[category];
+      if (!categories) {
+        return res.status(400).json({
+          status: false,
+          message: "Invalid category"
+        });
+      }
+    }
+
+    const suggestions = await ProductDao.getSuggestedItemsForNewUserDao(
+      userId,
+      categories
+    );
 
     if (!suggestions || suggestions.length === 0) {
-      return res.status(404).json({
-        status: false,
-        message: "No suggestions found for this user"
+      // Only "All Produce" being empty is an error; an empty tab is a valid result
+      if (isAll) {
+        return res.status(404).json({
+          status: false,
+          message: "No suggestions found for this user"
+        });
+      }
+      return res.status(200).json({
+        status: true,
+        message: "No items in this category",
+        items: []
       });
     }
 
@@ -1068,24 +1150,20 @@ exports.updateUserStatus = async (req, res) => {
 exports.getSuggestedItems = async (req, res) => {
   try {
     const { userId } = req.user;
+    const { category, search } = req.query; // NEW
 
-    // Log userId for debugging
     console.log('Fetching suggestions for userId:', userId);
 
-    // Check if the user is a first time user
-    const suggestions = await ProductDao.getSuggestedItemsDao(userId);
+    const suggestions = await ProductDao.getSuggestedItemsDao(userId, {
+      category,
+      search,
+    }); // CHANGED
 
-    if (!suggestions || suggestions.length === 0) {
-      return res.status(404).json({
-        status: false,
-        message: "No suggestions found for this user"
-      });
-    }
-
+    // CHANGED: an empty filter result isn't an error
     res.status(200).json({
       status: true,
       message: "Suggested items fetched successfully",
-      items: suggestions
+      items: suggestions || [],
     });
 
   } catch (error) {
