@@ -1,0 +1,2 @@
+export const RETAIL_CREDIT_LIMIT = 3500;
+export const WHOLESALE_CREDIT_LIMIT = 0;
