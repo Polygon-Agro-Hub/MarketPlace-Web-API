@@ -9,6 +9,7 @@ const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { uploadFileToS3 } = require("../middlewares/s3upload");
 const { deleteFromS3 } = require("../middlewares/s3delete");
+const { RETAIL_CREDIT_LIMIT, WHOLESALE_CREDIT_LIMIT } = require("../const/credit-limit");
 
 exports.getBuyerTypesByIdentifier = (identifier, type) => {
   return new Promise((resolve, reject) => {
@@ -115,11 +116,13 @@ exports.userLoginByPhone = (phoneNumber, buyerType) => {
 };
 
 exports.signupUser = (user, hashedPassword, nextId) => {
+  const retail_value = RETAIL_CREDIT_LIMIT;
+  const wholesale_value = WHOLESALE_CREDIT_LIMIT;
   return new Promise((resolve, reject) => {
     const sql = `
       INSERT INTO marketplaceusers 
-      (title, firstName, lastName, phoneCode, phoneNumber, phoneCode2, phoneNumber2, docType, nic, buyerType, email, password, isMarketPlaceUser, isSubscribe, companyName, companyPhoneCode, companyPhone, cusId, nearesCity) 
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (title, firstName, lastName, phoneCode, phoneNumber, phoneCode2, phoneNumber2, docType, nic, buyerType, email, password, isMarketPlaceUser, isSubscribe, companyName, companyPhoneCode, companyPhone, cusId, nearesCity, creditLimit) 
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     const values = [
@@ -142,6 +145,7 @@ exports.signupUser = (user, hashedPassword, nextId) => {
       user.companyPhoneNumber || null,
       nextId,
       user.city || null,
+      user.buyerType === "Retail" ? retail_value : wholesale_value,
     ];
 
     collectionofficer.query(sql, values, (err, results) => {
@@ -235,11 +239,14 @@ exports.getUserByGoogleId = (googleId) => {
 
 // Create user with Google authentication (consistent Promise wrapper)
 exports.createGoogleUser = (userData) => {
+  const retail_value = RETAIL_CREDIT_LIMIT;
+  const wholesale_value = WHOLESALE_CREDIT_LIMIT;
+
   return new Promise((resolve, reject) => {
     const sql = `
       INSERT INTO marketplaceusers 
-      (email, firstName, lastName, googleId, image, buyerType) 
-      VALUES (?, ?, ?, ?, ?, ?)
+      (email, firstName, lastName, googleId, image, buyerType, creditLimit) 
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `;
 
     const values = [
@@ -248,7 +255,9 @@ exports.createGoogleUser = (userData) => {
       userData.lastName,
       userData.googleId,
       userData.imageUrl || null,
-      "regular",
+      "Retail", // Default buyerType for Google users
+      retail_value, // Default credit limit for Google users
+
     ];
 
     collectionofficer.query(sql, values, (err, results) => {
@@ -2215,7 +2224,7 @@ exports.deleteResetTokenByUserId = (userId) =>
     );
   });
 
-  exports.checkDeleverOrders = (id) => {
+exports.checkDeleverOrders = (id) => {
   return new Promise((resolve, reject) => {
     const sql =
       `SELECT COUNT(*) AS count
