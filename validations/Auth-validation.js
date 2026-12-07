@@ -86,6 +86,8 @@ exports.editUserProfileSchema = Joi.object({
   companyPhone: Joi.string().optional().allow('', null),
   // NIC / Passport ID - retail users can update it from the profile page
   nic: Joi.string().trim().uppercase().optional().allow('', null),
+  // Retail users can change it once an order has been delivered
+  nearesCity: Joi.string().trim().optional().allow('', null),
 });
 
 exports.UserAddressItemsSchema = Joi.object({
