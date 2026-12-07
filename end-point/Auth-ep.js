@@ -1550,6 +1550,7 @@ exports.editUserProfile = async (req, res) => {
       companyPhoneCode,
       companyPhone,
       nic,
+      nearesCity,
     } = validatedData;
 
     const existingUser = await athDao.getUserById(userId);
@@ -1557,6 +1558,18 @@ exports.editUserProfile = async (req, res) => {
       return res
         .status(404)
         .json({ status: false, message: "User not found." });
+    }
+
+    let newCity = existingUser.nearesCity;
+    if (existingUser.buyerType !== "Wholesale" && nearesCity && nearesCity !== existingUser.nearesCity) {
+      const hasDeliveredOrder = await athDao.checkDeleverOrders(userId);
+      if (!hasDeliveredOrder) {
+        return res.status(400).json({
+          status: false,
+          message: "You can change the city once an order is delivered.",
+        });
+      }
+      newCity = nearesCity;
     }
 
     let newNic = existingUser.nic;
@@ -1679,6 +1692,7 @@ exports.editUserProfile = async (req, res) => {
       phoneNumber,
       image: profilePictureUrl,
       nic: newNic,
+      nearesCity: newCity,
     };
 
     // Add company details if user is wholesale
