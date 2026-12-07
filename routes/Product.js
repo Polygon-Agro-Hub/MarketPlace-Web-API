@@ -17,6 +17,8 @@ router.get("/package-details/:packageId", ProductEp.getPackageDetails);
 
 router.post("/package-add-to-cart", authMiddleware, ProductEp.packageAddToCart);
 
+router.post("/package/decrement", authMiddleware, ProductEp.packageDecrementFromCart);
+
 router.post("/product-add-to-cart", authMiddleware, ProductEp.productAddToCart);
 
 router.get("/get-product-type-count", ProductEp.getProductTypeCount);

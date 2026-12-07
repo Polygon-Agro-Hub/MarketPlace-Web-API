@@ -791,15 +791,19 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         p.sheduleDate AS scheduleDate, 
         p.status AS processStatus,
         p.discount AS discount,
-        p.invNo AS invoiceNo,  
-        CASE 
+        p.fullTotal,
+        p.deliveryCharge,
+        p.invNo AS invoiceNo,
+        COALESCE(c.fixDiscount, 0) AS couponDiscount,
+        CASE
           WHEN o.delivaryMethod = 'PICKUP' THEN 'PICKUP'
           WHEN o.delivaryMethod = 'DELIVERY' THEN 'DELIVERY'
           ELSE 'UNKNOWN'
         END AS deliveryType
       FROM orders o
       LEFT JOIN processorders p ON o.id = p.orderId
-      
+      LEFT JOIN coupon c ON c.id = p.couponId
+
       WHERE p.id = ? AND o.userId = ?
     `;
 
@@ -1459,7 +1463,44 @@ const getCouponUsageDao = (couponId, userId) => {
   });
 };
 
+
+const getAvailablePromosDao = async (today) => {
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT id, code, type, percentage, fixDiscount, applicatedTo, checkLimit, priceLimit,
+            DATE_FORMAT(endDate, '%Y-%m-%d') AS endDay
+       FROM coupon
+      WHERE category = 'Promos'
+        AND code IS NOT NULL
+        AND COALESCE(status, '') <> 'Disabled'
+        AND (startDate IS NULL OR DATE(startDate) <= ?)
+        AND (endDate   IS NULL OR DATE(endDate)   >= ?)
+      ORDER BY createdAt DESC
+      LIMIT 20`,
+    [today, today]
+  );
+  return rows;
+};
+
+// Coupon ids this user already used (same id OR same email, like getCouponUsageDao)
+const getUserUsedCouponIdsDao = async (userId) => {
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT DISTINCT po.couponId
+       FROM processorders po
+       JOIN orders o ON o.id = po.orderId
+       JOIN marketplaceusers u ON u.id = o.userId
+      WHERE po.couponId IS NOT NULL
+        AND (
+          u.id = ?
+          OR (u.email IS NOT NULL
+              AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
+        )`,
+    [userId, userId]
+  );
+  return rows.map((r) => r.couponId);
+};
+
 const CONFIRM_BEFORE_LABEL = "6:00 PM";
+const DASH_RETAIL_SERVICE_FEE = 180;
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
@@ -1600,24 +1641,27 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
 
   let serviceFee = 0;
   if (isDashOrder) {
-    serviceFee = isWholesale ? 0 : 180; // Dash Retail = 180, Dash Wholesale = 0
+    serviceFee = isWholesale ? 0 : DASH_RETAIL_SERVICE_FEE; // Dash Retail = 180, Dash Wholesale = 0
   }
 
   // ✅ Include serviceFee in currentSubtotal (Math fix)
   const currentSubtotal = round2(packagesTotal + alaCarteTotal + deliveryFee + serviceFee);
 
-  const packagePriceAdjustment = Math.max(
-    packages.length
-      ? round2(toNum(order.originalAmount) - currentSubtotal)
-      : 0,
-    0
-  );
-  const discount = round2(itemDiscountTotal + packagePriceAdjustment);
-
   const total = Math.max(
     round2(packagesTotal + alaCarteTotal - itemDiscountTotal - couponDiscount + deliveryFee + serviceFee),
     0
   );
+
+  const creditPaidForCheck = round2(toNum(order.creditPaid));
+  const creditAppliedForCheck = round2(Math.min(creditPaidForCheck, total));
+  const isFullyCreditOrder =
+    creditAppliedForCheck > 0 && total - creditAppliedForCheck <= 0.01;
+
+  const packagePriceAdjustment =
+    !isFullyCreditOrder && packages.length
+      ? Math.max(round2(toNum(order.originalAmount) - currentSubtotal), 0)
+      : 0;
+  const discount = round2(itemDiscountTotal + packagePriceAdjustment);
 
   // ---------- 5. Already paid + payment type ----------
   const method = (order.paymentMethod || "").toLowerCase();
@@ -1721,7 +1765,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       scheduledDate: order.scheduleDate,
       scheduledTime: order.sheduleTime,
       receiver: {
-        name: [order.title, order.fullName].filter(Boolean).join(" "),
+        name: [order.title, order.fullName].filter(Boolean).join(". "),
         phones: [
           formatPhone(order.phonecode1, order.phone1),
           formatPhone(order.phonecode2, order.phone2),
@@ -1997,8 +2041,20 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
   const couponDiscount = row.isCoupon && !isFreeDelivery ? round2(toNum(row.couponValue)) : 0;
 
+  // Dash retail orders carry a service fee that must stay in the stored total
+  const [feeRows] = await conn.query(
+    `SELECT o.orderApp, mu.buyerType
+     FROM orders o
+     LEFT JOIN marketplaceusers mu ON mu.id = o.userId
+     WHERE o.id = ?`,
+    [orderId]
+  );
+  const isDashOrder = String(feeRows[0]?.orderApp || "").trim().toLowerCase() === "dash";
+  const isWholesale = String(feeRows[0]?.buyerType || "").trim().toLowerCase() === "wholesale";
+  const serviceFee = isDashOrder && !isWholesale ? DASH_RETAIL_SERVICE_FEE : 0;
+
   const total = Math.max(
-    round2(packagesTotal + toNum(sumRows[0].normalTotal) + deliveryFee - couponDiscount),
+    round2(packagesTotal + toNum(sumRows[0].normalTotal) + deliveryFee + serviceFee - couponDiscount),
     0
   );
   const discount = round2(toNum(sumRows[0].discountTotal));
@@ -2094,12 +2150,16 @@ const handleConfirmationPaymentSuccess = async ({ reference, transactionId, amou
   const creditApplied = parseFloat(match[2]);
 
   const [rows] = await collectionofficer.promise().query(
-    `SELECT o.userId FROM processorders po INNER JOIN orders o ON o.id = po.orderId WHERE po.id = ?`,
+    `SELECT o.userId, mu.buyerType
+     FROM processorders po
+     INNER JOIN orders o ON o.id = po.orderId
+     LEFT JOIN marketplaceusers mu ON mu.id = o.userId
+     WHERE po.id = ?`,
     [processOrderId]
   );
   if (!rows.length) throw codedError("NOT_FOUND", "Order not found");
 
-  const data = await getOrderConfirmationDao(processOrderId, rows[0].userId);
+  const data = await getOrderConfirmationDao(processOrderId, rows[0].userId, rows[0].buyerType);
   if (!data) throw codedError("NOT_FOUND", "Order not found");
 
   return confirmAfterCardPaymentDao({
@@ -2216,5 +2276,7 @@ module.exports = {
   saveUpdatedOrderPrices,
   getOrderComplaintDao,
   getComplaintImagesDao,
-  getCouponUsageDao
+  getCouponUsageDao,
+  getAvailablePromosDao,
+  getUserUsedCouponIdsDao,
 };

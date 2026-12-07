@@ -4,7 +4,6 @@ const Joi = require('joi');
 exports.loginAdminSchema = Joi.object({
     email: Joi.string().required(),
     password: Joi.string().required(),
-    buyerType:Joi.string().required(),
 });
 
 exports.signupAdminSchema = Joi.object({
@@ -85,6 +84,8 @@ exports.editUserProfileSchema = Joi.object({
   companyName: Joi.string().optional().allow('', null),
   companyPhoneCode: Joi.string().optional().allow('', null),
   companyPhone: Joi.string().optional().allow('', null),
+  // NIC / Passport ID - retail users can update it from the profile page
+  nic: Joi.string().trim().uppercase().optional().allow('', null),
 });
 
 exports.UserAddressItemsSchema = Joi.object({
