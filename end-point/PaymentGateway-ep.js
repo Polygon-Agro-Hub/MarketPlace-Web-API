@@ -7,7 +7,7 @@ const paymentGatewayFactory = require("../services/payment/payment.factory");
 const orderPlacementService = require("../services/payment/order-placement.service");
 const RetailOrderDao = require("../dao/RetailOrder-dao");
 const UserDao = require("../dao/user-dao");
-const WalletDao = require("../dao/Wallet-dao"); // NEW
+const WalletDao = require("../dao/wallet-dao"); // NEW
 const {
   plantcare,
   collectionofficer,
