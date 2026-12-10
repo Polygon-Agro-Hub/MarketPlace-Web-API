@@ -1978,11 +1978,10 @@ exports.deleteAccountDao = (userId) => {
         await runQuery(conn, "DELETE FROM excludelist WHERE userId = ?", [userId]);
         await runQuery(conn, "DELETE FROM resetpasswordtoken WHERE userId = ?", [userId]);
 
-        // Anonymise user: keep only id, nic, cusId, created_at
+        // Anonymise user: keep only id, nic, cusId, created_at, salesAgent
         await runQuery(
           conn,
           `UPDATE marketplaceusers SET
-             salesAgent = NULL,
              googleId = NULL,
              title = NULL,
              firstName = NULL,
