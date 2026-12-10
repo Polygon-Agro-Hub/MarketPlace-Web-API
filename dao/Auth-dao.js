@@ -2088,7 +2088,7 @@ exports.restoreDeletedUser = (userId, user, hashedPassword) => {
     firstTimeUser = 0,
     rateofCus = 'NOR',
     creditBalance = 0.00,
-    creditLimit = 3500.00,
+    creditLimit = ?,
     creditLimitBonusTier = 0.00,
     isActive = 1,
     deletedAt = NULL,
@@ -2115,6 +2115,7 @@ exports.restoreDeletedUser = (userId, user, hashedPassword) => {
       user.companyPhoneCode || null,
       user.companyPhoneNumber || null,
       user.city || null,
+      user.buyerType === "Retail" ? RETAIL_CREDIT_LIMIT : WHOLESALE_CREDIT_LIMIT,
       userId,
     ];
 
