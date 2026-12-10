@@ -924,7 +924,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS productPrice,
+        mp.packageFee AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1080,9 +1080,9 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           mp.productPrice,
           mp.packingFee,
           mp.serviceFee,
-          (mp.productPrice + mp.packingFee + mp.serviceFee) AS unitPrice,
+          mp.packageFee AS unitPrice,
           op.qty AS quantity,
-          ((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty) AS amount
+          (mp.packageFee * op.qty) AS amount
         FROM orderpackage op
         JOIN marketplacepackages mp ON op.packageId = mp.id
         WHERE op.orderId = ?
@@ -2032,7 +2032,7 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   );
 
   const [pkgRows] = await conn.query(
-    `SELECT COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty), 0) AS packagesTotal
+    `SELECT COALESCE(SUM((mp.packageFee * op.qty), 0) AS packagesTotal
      FROM orderpackage op
      JOIN marketplacepackages mp ON mp.id = op.packageId
      WHERE op.orderId = ?`,
