@@ -793,6 +793,9 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         p.discount AS discount,
         p.fullTotal,
         p.deliveryCharge,
+        p.isCoupon,
+        p.couponType,
+        (p.isCoupon = 1 AND p.couponType LIKE 'Free Delivery') AS isFreeDeliveryCoupon,
         p.invNo AS invoiceNo,
         u.buyerType,
         COALESCE(c.fixDiscount, 0) AS couponDiscount,
@@ -921,7 +924,8 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS productPrice,
+        mp.packageFee AS productPrice,
+        mp.packageFee AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1055,6 +1059,8 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         po.creditPaid,
         po.moneyPaid,
         po.deliveryCharge AS processDeliveryCharge,
+        po.curDlvrCharge,
+        po.status AS orderStatus,
         COALESCE(mu.isDashUser, 0) AS isDashUser
       FROM processorders po
       INNER JOIN orders o ON po.orderId = o.id
@@ -1070,20 +1076,17 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
       const actualOrderId = invoice.actualOrderId;
 
       const familyPackItemsQuery = `
-        SELECT 
-          op.id,
-          mp.id AS packageId,
-          mp.displayName AS name,
-          mp.productPrice,
-          mp.packingFee,
-          mp.serviceFee,
-          (mp.productPrice + mp.packingFee + mp.serviceFee) AS unitPrice,
-          op.qty AS quantity,
-          ((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty) AS amount
-        FROM orderpackage op
-        JOIN marketplacepackages mp ON op.packageId = mp.id
-        WHERE op.orderId = ?
-      `;
+          SELECT 
+            op.id,
+            mp.id AS packageId,
+            mp.displayName AS name,
+            mp.packageFee AS unitPrice,
+            op.qty AS quantity,
+            (mp.packageFee * op.qty) AS amount
+          FROM orderpackage op
+          JOIN marketplacepackages mp ON op.packageId = mp.id
+          WHERE op.orderId = ?
+          `;
 
       // unitPrice is always calculated per 1 kg (for weight units):
       //   kg -> normalPrice / qty                (2 kg, 300   => 150 per kg)
@@ -1170,7 +1173,16 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           invoice.isCoupon &&
           (invoice.couponType === 'Free Delivery' || invoice.couponType === 'Free Delivary');
 
-        const deliveryFee = parseFloat(invoice.processDeliveryCharge || 0).toFixed(2);
+        // Delivered orders show the charge recorded on delivery (curDlvrCharge).
+        // Free Delivery coupons and orders with no recorded charge keep deliveryCharge.
+        const isDelivered =
+          String(invoice.orderStatus || '').trim().toLowerCase() === 'delivered';
+        const useCurrentCharge =
+          isDelivered && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
+
+        const deliveryFee = parseFloat(
+          (useCurrentCharge ? invoice.curDlvrCharge : invoice.processDeliveryCharge) || 0
+        ).toFixed(2);
 
         const pickupInfo = await getPickupInfo(isPickup, invoice.centerId);
 
@@ -1552,7 +1564,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       op.id AS orderPackageId,
       op.qty AS packageQty,
       mp.displayName,
-      (mp.productPrice + mp.packingFee + mp.serviceFee) AS price,
+      mp.packageFee AS price,
       pt.typeName,
       pd.qty AS itemQty
     FROM orderpackage op
@@ -2029,10 +2041,10 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   );
 
   const [pkgRows] = await conn.query(
-    `SELECT COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty), 0) AS packagesTotal
-     FROM orderpackage op
-     JOIN marketplacepackages mp ON mp.id = op.packageId
-     WHERE op.orderId = ?`,
+    `SELECT COALESCE(SUM(mp.packageFee * op.qty), 0) AS packagesTotal
+   FROM orderpackage op
+   JOIN marketplacepackages mp ON mp.id = op.packageId
+   WHERE op.orderId = ?`,
     [processOrderId]
   );
 

@@ -59,4 +59,6 @@ router.post('/bulk-remove-products',authMiddleware,ProductEp.bulkRemoveCartProdu
 
 router.get("/checkout/schedule-info", authMiddleware, ProductEp.getCheckoutScheduleInfo);
 
+router.get("/validate-items", authMiddleware, ProductEp.validateCartItems);
+
 module.exports = router;

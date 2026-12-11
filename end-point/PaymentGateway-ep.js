@@ -7,6 +7,7 @@ const paymentGatewayFactory = require("../services/payment/payment.factory");
 const orderPlacementService = require("../services/payment/order-placement.service");
 const RetailOrderDao = require("../dao/RetailOrder-dao");
 const UserDao = require("../dao/user-dao");
+const WalletDao = require("../dao/wallet-dao"); // NEW
 const {
   plantcare,
   collectionofficer,
@@ -278,12 +279,6 @@ const fulfillPaidCheckout = async (pendingSession, paymentId) => {
   return placeOrderAfterPayment(payload, paymentId);
 };
 
-/**
- * 1. INITIATE PAYMENT CHECKOUT (Adapter & Factory Pattern)
- * Creates the order (unpaid) in a transaction, then generates the
- * Payments.lk hosted session. The webhook / status fallback marks it paid.
- */
-
 const toDateStr = (v) => (v ? String(v).slice(0, 10) : null);
 
 /**
@@ -302,6 +297,18 @@ exports.initiatePayment = async (req, res) => {
     const userId = req.user?.userId || req.user?.id;
     if (!userId) {
       return res.status(401).json({ status: false, message: "Unauthorized. Please log in." });
+    }
+
+    // ------------------------------------------------------------------
+    // 0. NEW: block ordering while the Polygon Wallet is negative
+    // ------------------------------------------------------------------
+    const walletBalance = await UserDao.getCreditBalanceByUserId(userId);
+    if (walletBalance < 0) {
+      return res.status(403).json({
+        status: false,
+        code: "NEGATIVE_WALLET",
+        message: "Please clear your negative Polygon Wallet balance before placing a new order.",
+      });
     }
 
     // ------------------------------------------------------------------
@@ -362,7 +369,7 @@ exports.initiatePayment = async (req, res) => {
       flatNumber, floorNumber, deliveryMethod, title, phone1, fullName,
       centerId, deliveryDate, scheduleType, selectedDays = null,
       validPeriod = null, sheduleDate = null,
-      isCoupon = false, couponCode = null,   // NEW
+      isCoupon = false, couponCode = null,
     } = checkoutDetails;
 
     if (!deliveryMethod || !title || !phone1 || !fullName) {
@@ -395,7 +402,7 @@ exports.initiatePayment = async (req, res) => {
     }
 
     // ------------------------------------------------------------------
-    // 3b. NEW: coupon pre-check BEFORE the customer is sent to the gateway.
+    // 3b. Coupon pre-check BEFORE the customer is sent to the gateway.
     //     Read-only (no lock, no usedCount change). The real check + claim runs
     //     when the order is actually placed (reserveCouponWithTransaction); this
     //     just stops people paying for an order that would be rejected because
@@ -722,6 +729,8 @@ exports.initiatePayment = async (req, res) => {
  * 2. WEBHOOK HANDLER (Signed Webhook Verification & Order Finalisation)
  * Endpoint: POST /api/payment/webhook
  */
+
+
 exports.handleWebhook = async (req, res) => {
   console.log("[HIT]", require("os").hostname(), process.pid);
   let eventId = null;
@@ -799,6 +808,7 @@ exports.handleWebhook = async (req, res) => {
       return res.status(200).json({ received: true });
     }
 
+    // Polygon Wallet: clearing a negative balance (CREDIT_<userId>_<cents>_<ts>)
     const creditPayment = parseCreditBalanceReference(event.reference);
     if (creditPayment) {
       if (event.isPaid) {
@@ -816,15 +826,29 @@ exports.handleWebhook = async (req, res) => {
         }
 
         try {
-          await UserDao.updateCreditBalanceByUserIdDao(creditPayment.userId);
-          console.log(
-            `[Credit Payment] User ${creditPayment.userId} credit balance cleared`
-          );
+          await WalletDao.settleClear({
+            reference: event.reference,
+            userId: creditPayment.userId,
+            paymentId: event.paymentId,
+            paidAmount: event.amount,
+          });
+          console.log(`[Credit Payment] User ${creditPayment.userId} negative balance cleared`);
         } catch (creditErr) {
+          if (["AMOUNT_MISMATCH", "NOT_FOUND", "USER_MISMATCH"].includes(creditErr.code)) {
+            console.error(
+              `[Credit Payment] MANUAL REVIEW ${event.reference} (${creditErr.code}): ${creditErr.message}`
+            );
+            return res.status(200).json({ received: true, needsReview: true });
+          }
           unmarkPaymentProcessed(eventId);
           console.error("[Credit Payment] Failed to clear credit balance:", creditErr);
           return res.status(500).json({ error: "Failed to update credit balance" });
         }
+      } else if (event.eventType === "payment.failed" || event.eventType === "checkout.expired") {
+        await WalletDao.markStatus(
+          event.reference,
+          event.eventType === "checkout.expired" ? "EXPIRED" : "FAILED"
+        );
       }
 
       return res.status(200).json({ received: true });
@@ -1006,6 +1030,7 @@ exports.getOrderStatus = async (req, res) => {
       });
     }
 
+    // Polygon Wallet: clearing a negative balance
     const creditPayment = parseCreditBalanceReference(reference);
     if (creditPayment) {
       if (String(creditPayment.userId) !== String(userId)) {
@@ -1015,12 +1040,25 @@ exports.getOrderStatus = async (req, res) => {
         });
       }
 
-      const checkoutId = req.query.checkout || req.query.checkoutId;
-      if (!checkoutId) {
-        return res.status(400).json({
-          status: false,
-          message: "Checkout ID is required for credit balance payment status",
+      const walletTx = await WalletDao.getByReference(reference);
+      if (!walletTx) {
+        return res.status(404).json({ status: false, message: "Wallet payment not found" });
+      }
+      if (walletTx.status === "SUCCEEDED") {
+        return res.status(200).json({
+          status: true,
+          isCompleted: true,
+          amount: Number(walletTx.amount),
+          newBalance: Number(walletTx.balanceAfter),
         });
+      }
+      if (walletTx.status === "FAILED" || walletTx.status === "EXPIRED") {
+        return res.status(200).json({ status: true, isCompleted: false, sessionStatus: walletTx.status });
+      }
+
+      const checkoutId = req.query.checkout || req.query.checkoutId || walletTx.checkoutId;
+      if (!checkoutId) {
+        return res.status(200).json({ status: true, isCompleted: false, sessionStatus: "PENDING" });
       }
 
       try {
@@ -1028,23 +1066,20 @@ exports.getOrderStatus = async (req, res) => {
         const checkoutData = await strategy.retrieveCheckout(checkoutId);
         const paymentSucceeded =
           checkoutData &&
-          (checkoutData.status === "completed" ||
-            checkoutData.payment?.status === "succeeded");
+          (checkoutData.status === "completed" || checkoutData.payment?.status === "succeeded");
 
         if (paymentSucceeded) {
-          const amountCents =
-            checkoutData.payment?.amountCents ?? checkoutData.amountCents;
-          const paidAmount =
-            typeof amountCents === "number" ? amountCents / 100 : null;
-
-          if (paidAmount === null || Math.abs(paidAmount - creditPayment.amount) > 0.01) {
-            return res.status(400).json({
-              status: false,
-              message: "Payment amount mismatch",
-            });
+          const amountCents = checkoutData.payment?.amountCents ?? checkoutData.amountCents;
+          if (typeof amountCents !== "number") {
+            return res.status(502).json({ status: false, message: "Payment verification did not include an amount" });
           }
 
-          const result = await UserDao.updateCreditBalanceByUserIdDao(userId);
+          const result = await WalletDao.settleClear({
+            reference,
+            userId,
+            paymentId: checkoutData.payment?.id || checkoutData.paymentId,
+            paidAmount: amountCents / 100,
+          });
           return res.status(200).json({
             status: true,
             isCompleted: true,
@@ -1060,10 +1095,7 @@ exports.getOrderStatus = async (req, res) => {
         });
       } catch (creditStatusErr) {
         console.error("[Credit Payment] Failed to retrieve payment status:", creditStatusErr);
-        return res.status(502).json({
-          status: false,
-          message: "Failed to retrieve credit payment status",
-        });
+        return res.status(502).json({ status: false, message: "Failed to retrieve credit payment status" });
       }
     }
 
@@ -1093,7 +1125,7 @@ exports.getOrderStatus = async (req, res) => {
       });
     }
 
-    // ---- NEW: saved card payments (no checkout exists, so check the payment itself) ----
+    // ---- saved card payments (no checkout exists, so check the payment itself) ----
     const isSavedCardSession = String(pendingSession.sessionId || "").startsWith("PAY:");
 
     if (isSavedCardSession) {
@@ -1139,7 +1171,7 @@ exports.getOrderStatus = async (req, res) => {
         sessionStatus: pendingSession.status,
       });
     }
-    // ---- END NEW ----
+    // ---- END saved card ----
 
     // Fallback sync: If still PENDING, verify directly with Payments.lk API
     const targetCheckoutId = req.query.checkout || req.query.checkoutId || pendingSession.sessionId;
@@ -1231,6 +1263,16 @@ const toCardResponse = (card, profile) => ({
   email: card.customerEmail || profile.email || "",
 });
 
+// NEW: was called in handleWebhook but never defined.
+// A customer keeps only one card: when a new one is saved, delete the others.
+const replaceOldCards = async (email, keepCardId) => {
+  if (!email || !keepCardId) return;
+  for await (const card of lk.cards.listAll({ customerEmail: email })) {
+    if (card.id !== keepCardId && card.active && !card.retiredAt) {
+      await lk.cards.delete(card.id);
+    }
+  }
+};
 
 exports.getSavedCard = async (req, res) => {
   try {
@@ -1247,6 +1289,35 @@ exports.getSavedCard = async (req, res) => {
     console.error("[Card] get failed:", err);
     return res.status(500).json({ status: false, message: "Failed to load saved card" });
   }
+};
+
+// Decides whether the "keep this card" option can be offered for this user.
+const getSaveCardAvailability = async (profile) => {
+  if (!profile?.email) {
+    return {
+      available: false,
+      reason: "NO_EMAIL",
+      message: "Save Card is unavailable because no email is added to your profile.",
+    };
+  }
+  try {
+    const existing = await findActiveCard(profile.email);
+    if (existing) {
+      return {
+        available: false,
+        reason: "CARD_ALREADY_SAVED",
+        message: "Save Card is unavailable because you already have a saved card. Remove it first to save a new one.",
+      };
+    }
+  } catch (err) {
+    console.warn("[Wallet] Saved card lookup failed:", err.message);
+    return {
+      available: false,
+      reason: "LOOKUP_FAILED",
+      message: "Save Card is temporarily unavailable. Please try again later.",
+    };
+  }
+  return { available: true, reason: null, message: null };
 };
 
 exports.addCard = async (req, res) => {
@@ -1311,6 +1382,85 @@ exports.removeCard = async (req, res) => {
   }
 };
 
+/* ───────────── Polygon Wallet (NEW) ───────────── */
+
+exports.getWallet = async (req, res) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const [balance, transactions] = await Promise.all([
+      WalletDao.getBalance(userId),
+      WalletDao.getTransactions(userId),
+    ]);
+    return res.status(200).json({ status: true, data: { balance, transactions } });
+  } catch (err) {
+    console.error("[Wallet] get failed:", err);
+    return res.status(500).json({ status: false, message: "Failed to load wallet" });
+  }
+};
+
+exports.clearNegativeBalance = async (req, res) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const balance = await WalletDao.getBalance(userId);
+    if (balance >= 0) {
+      return res.status(400).json({ status: false, message: "Your wallet balance is not negative." });
+    }
+
+    const amount = Math.round(Math.abs(balance) * 100) / 100;
+    const amountCents = Math.round(amount * 100);
+    const profile = (await PGdao.getUserProfile(userId)) || {};
+    const saveCardInfo = await getSaveCardAvailability(profile);
+
+    let returnPath = String(req.body?.returnPath || "/");
+    if (!returnPath.startsWith("/") || returnPath.startsWith("//")) returnPath = "/";
+
+    const origin =
+      req.get("origin") ||
+      (req.get("referer") ? new URL(req.get("referer")).origin : null) ||
+      process.env.FRONTEND_URL;
+
+    // Must match parseCreditBalanceReference: CREDIT_<userId>_<amountCents>_<timestamp>
+    const reference = `CREDIT_${userId}_${amountCents}_${Date.now()}`;
+
+
+
+    const saveCard = Boolean(profile.email);
+
+    const checkout = await lk.checkouts.create(
+      {
+        amountCents,
+        description: "Polygon Wallet balance payment",
+        reference,
+        customer: {
+          name: `${profile.firstName || ""} ${profile.lastName || ""}`.trim() || "Customer",
+          ...(profile.email ? { email: profile.email } : {}),
+        },
+        saveCard,
+        successUrl: `${origin}${returnPath}?wallet=return&reference=${reference}`,
+        cancelUrl: `${origin}${returnPath}`,
+      },
+      { idempotencyKey: reference }
+    );
+
+    // Ledger row first, so webhook / status fallback can always find it
+    await WalletDao.createPendingClear({
+      userId,
+      reference,
+      checkoutId: checkout.id,
+      amount,
+    });
+
+    return res.status(200).json({
+      status: true,
+      data: { checkoutUrl: checkout.url, reference, amount },
+    });
+  } catch (err) {
+    console.error("[Wallet] clear failed:", err);
+    return res.status(502).json({ status: false, message: "Could not start payment. Please try again." });
+  }
+};
+
+/* ───────────── Card verification helpers ───────────── */
 
 const cardWasSavedBy = async (email, paymentId) => {
   for await (const card of lk.cards.listAll({ customerEmail: email })) {

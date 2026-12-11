@@ -650,7 +650,7 @@ exports.confirmOrderConfirmation = async (req, res) => {
     if (isCardFlow) {
       const userProfile = (await PGdao.getUserProfile(userId)) || {};
       const customer = {
-        firstName: data.details.receiver.name || userProfile.firstName || "Customer",
+        firstName: userProfile.firstName || "Customer",
         lastName: userProfile.lastName || "",
         email: userProfile.email || "customer@govimart.lk",
         phone: userProfile.phoneNumber || "",

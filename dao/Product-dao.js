@@ -218,12 +218,12 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.description, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal
-        FROM marketplacepackages mp
-        LEFT JOIN definepackage dp ON mp.id = dp.packageId
-        WHERE mp.status = 'Enabled' 
-        AND mp.isValid = 1 AND dp.id IS NOT NULL
-        `;
+      SELECT mp.id, mp.displayName, mp.description, mp.image, mp.packageFee AS subTotal
+      FROM marketplacepackages mp
+      LEFT JOIN definepackage dp ON mp.id = dp.packageId
+      WHERE mp.status = 'Enabled' 
+      AND mp.isValid = 1 AND dp.id IS NOT NULL
+    `;
 
     const params = [];
 
@@ -233,7 +233,7 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.description, mp.image
+    GROUP BY mp.id, mp.displayName, mp.description, mp.image, mp.packageFee
     ORDER BY mp.displayName ASC`;
 
     collectionofficer.query(sql, params, (err, results) => {
@@ -652,7 +652,7 @@ exports.getCartPackagesDao = (cartId) => {
         mp.displayName as packageName,
         mp.image,
         mp.description,
-        (mp.productPrice+mp.packingFee+mp.serviceFee) as price,
+        mp.packageFee as price,
         mp.status,
         mp.isValid,
         mp.packageType,
@@ -716,7 +716,7 @@ exports.getCartPackagesDao = (cartId, earliestScheduleDate = null) => {
         mp.displayName as packageName,
         mp.image,
         mp.description,
-        (mp.productPrice+mp.packingFee+mp.serviceFee) as price,
+        mp.packageFee as price,
         mp.status,
         mp.isValid,
         mp.packageType,
@@ -795,14 +795,17 @@ exports.getPackageMarketplaceItemsDao = (packageId) => {
         ) AS quantity,
         mi.isEnable AS isEnable
       FROM (
-        SELECT DISTINCT dpi.productType AS productTypeId
-        FROM definepackage dp
-        JOIN definepackageitems dpi ON dpi.definePackageId = dp.id
-        WHERE dp.packageId = ?
+        SELECT DISTINCT pd.productTypeId
+        FROM packagedetails pd
+        WHERE pd.packageId = ?
       ) packageTypes
-      JOIN definepackageitems dpi ON dpi.productType = packageTypes.productTypeId
-      JOIN definepackage dp       ON dp.id = dpi.definePackageId
-      JOIN marketplaceitems mi   ON mi.id = dpi.productId
+      JOIN marketplaceitems mi
+        ON mi.productTypeId = packageTypes.productTypeId
+       AND mi.category = 'Retail'
+      LEFT JOIN definepackageitems dpi
+        ON dpi.productId = mi.id
+       AND dpi.productType = packageTypes.productTypeId
+      LEFT JOIN definepackage dp ON dp.id = dpi.definePackageId
       GROUP BY packageTypes.productTypeId, mi.id, mi.displayName, mi.isEnable
       ORDER BY packageTypes.productTypeId, mi.displayName ASC
     `;
@@ -1254,10 +1257,8 @@ exports.searchProductsAndPackagesDao = (searchTerm) => {
         mp.displayName, 
         mp.image, 
         mp.description,
-        mp.productPrice,
-        mp.packingFee,
-        mp.serviceFee,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal,
+        mp.packageFee,
+        mp.packageFee AS subTotal,
         'package' as type,
         NULL as normalPrice,
         NULL as discountedPrice,
@@ -1478,4 +1479,31 @@ exports.getPackageDetailsDao = (packageId) => {
       }
     });
   });
+};
+
+
+// Returns disabled / invalid packages and disabled products currently in the cart
+exports.getCartDisabledItemsDao = async (cartId) => {
+  const pkgSql = `
+    SELECT mp.id AS packageId, mp.displayName AS name, mp.status, mp.isValid
+    FROM cartpackage cp
+    JOIN marketplacepackages mp ON mp.id = cp.packageId
+    WHERE cp.cartId = ?
+      AND (mp.status = 'Disabled' OR mp.isValid = 0)
+  `;
+
+  const prodSql = `
+    SELECT mi.id AS productId, mi.displayName AS name
+    FROM cartadditionalitems cai
+    JOIN marketplaceitems mi ON mi.id = cai.productId
+    WHERE cai.cartId = ?
+      AND mi.isEnable = 0
+  `;
+
+  const [[packages], [products]] = await Promise.all([
+    collectionofficer.promise().query(pkgSql, [cartId]),
+    collectionofficer.promise().query(prodSql, [cartId]),
+  ]);
+
+  return { packages, products };
 };
