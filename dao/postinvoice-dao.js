@@ -73,10 +73,8 @@ exports.getFamilyPackItemsDAO = (orderId) => {
         op.qty,
         mp.id AS packageId,
         mp.displayName AS name,
-        mp.packingFee,
-        mp.serviceFee,
         op.reviewValue,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS amount
+        mp.packageFee AS amount
       FROM orderpackage op
       JOIN marketplacepackages mp ON op.packageId = mp.id
       WHERE op.orderId = ?
