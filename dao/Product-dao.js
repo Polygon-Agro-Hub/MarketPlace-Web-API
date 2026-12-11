@@ -795,14 +795,17 @@ exports.getPackageMarketplaceItemsDao = (packageId) => {
         ) AS quantity,
         mi.isEnable AS isEnable
       FROM (
-        SELECT DISTINCT dpi.productType AS productTypeId
-        FROM definepackage dp
-        JOIN definepackageitems dpi ON dpi.definePackageId = dp.id
-        WHERE dp.packageId = ?
+        SELECT DISTINCT pd.productTypeId
+        FROM packagedetails pd
+        WHERE pd.packageId = ?
       ) packageTypes
-      JOIN definepackageitems dpi ON dpi.productType = packageTypes.productTypeId
-      JOIN definepackage dp       ON dp.id = dpi.definePackageId
-      JOIN marketplaceitems mi   ON mi.id = dpi.productId
+      JOIN marketplaceitems mi
+        ON mi.productTypeId = packageTypes.productTypeId
+       AND mi.category = 'Retail'
+      LEFT JOIN definepackageitems dpi
+        ON dpi.productId = mi.id
+       AND dpi.productType = packageTypes.productTypeId
+      LEFT JOIN definepackage dp ON dp.id = dpi.definePackageId
       GROUP BY packageTypes.productTypeId, mi.id, mi.displayName, mi.isEnable
       ORDER BY packageTypes.productTypeId, mi.displayName ASC
     `;
