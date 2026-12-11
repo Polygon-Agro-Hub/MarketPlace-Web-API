@@ -1059,6 +1059,8 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         po.creditPaid,
         po.moneyPaid,
         po.deliveryCharge AS processDeliveryCharge,
+        po.curDlvrCharge,
+        po.status AS orderStatus,
         COALESCE(mu.isDashUser, 0) AS isDashUser
       FROM processorders po
       INNER JOIN orders o ON po.orderId = o.id
@@ -1171,7 +1173,16 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           invoice.isCoupon &&
           (invoice.couponType === 'Free Delivery' || invoice.couponType === 'Free Delivary');
 
-        const deliveryFee = parseFloat(invoice.processDeliveryCharge || 0).toFixed(2);
+        // Delivered orders show the charge recorded on delivery (curDlvrCharge).
+        // Free Delivery coupons and orders with no recorded charge keep deliveryCharge.
+        const isDelivered =
+          String(invoice.orderStatus || '').trim().toLowerCase() === 'delivered';
+        const useCurrentCharge =
+          isDelivered && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
+
+        const deliveryFee = parseFloat(
+          (useCurrentCharge ? invoice.curDlvrCharge : invoice.processDeliveryCharge) || 0
+        ).toFixed(2);
 
         const pickupInfo = await getPickupInfo(isPickup, invoice.centerId);
 
