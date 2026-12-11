@@ -924,7 +924,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS productPrice,
+        mp.packageFee AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1073,20 +1073,17 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
       const actualOrderId = invoice.actualOrderId;
 
       const familyPackItemsQuery = `
-        SELECT 
-          op.id,
-          mp.id AS packageId,
-          mp.displayName AS name,
-          mp.productPrice,
-          mp.packingFee,
-          mp.serviceFee,
-          (mp.productPrice + mp.packingFee + mp.serviceFee) AS unitPrice,
-          op.qty AS quantity,
-          ((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty) AS amount
-        FROM orderpackage op
-        JOIN marketplacepackages mp ON op.packageId = mp.id
-        WHERE op.orderId = ?
-      `;
+          SELECT 
+            op.id,
+            mp.id AS packageId,
+            mp.displayName AS name,
+            mp.packageFee AS unitPrice,
+            op.qty AS quantity,
+            (mp.packageFee * op.qty) AS amount
+          FROM orderpackage op
+          JOIN marketplacepackages mp ON op.packageId = mp.id
+          WHERE op.orderId = ?
+          `;
 
       // unitPrice is always calculated per 1 kg (for weight units):
       //   kg -> normalPrice / qty                (2 kg, 300   => 150 per kg)
@@ -2032,10 +2029,10 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   );
 
   const [pkgRows] = await conn.query(
-    `SELECT COALESCE(SUM((mp.productPrice + mp.packingFee + mp.serviceFee) * op.qty), 0) AS packagesTotal
-     FROM orderpackage op
-     JOIN marketplacepackages mp ON mp.id = op.packageId
-     WHERE op.orderId = ?`,
+    `SELECT COALESCE(SUM(mp.packageFee * op.qty), 0) AS packagesTotal
+   FROM orderpackage op
+   JOIN marketplacepackages mp ON mp.id = op.packageId
+   WHERE op.orderId = ?`,
     [processOrderId]
   );
 

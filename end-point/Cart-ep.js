@@ -969,6 +969,22 @@ exports.createOrder = (req, res) => {
               console.log('Transaction committed successfully');
               releaseConnection(connection);
 
+              // NEW: save the delivery address to Saved Addresses (skips duplicates)
+              if (deliveryMethod === 'home') {
+                CartDao.saveUserAddressIfNew(userId, buildingType, {
+                  saveAs, title, fullName,
+                  phoneCode1, phone1, phoneCode2, phone2,
+                  longitude: geoLongitude,
+                  latitude: geoLatitude,
+                  houseNo,
+                  streetName: street,
+                  city: cityName,
+                  buildingNo, buildingName,
+                  unitNo: flatNumber,
+                  floorNo: floorNumber,
+                }).catch((err) => console.warn('Could not save user address:', err.message));
+              }
+
               CartDao.clearCart(cartId)
                 .then((cartCleared) => {
                   if (cartCleared) {

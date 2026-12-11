@@ -729,6 +729,8 @@ exports.initiatePayment = async (req, res) => {
  * 2. WEBHOOK HANDLER (Signed Webhook Verification & Order Finalisation)
  * Endpoint: POST /api/payment/webhook
  */
+
+
 exports.handleWebhook = async (req, res) => {
   console.log("[HIT]", require("os").hostname(), process.pid);
   let eventId = null;
@@ -1289,6 +1291,35 @@ exports.getSavedCard = async (req, res) => {
   }
 };
 
+// Decides whether the "keep this card" option can be offered for this user.
+const getSaveCardAvailability = async (profile) => {
+  if (!profile?.email) {
+    return {
+      available: false,
+      reason: "NO_EMAIL",
+      message: "Save Card is unavailable because no email is added to your profile.",
+    };
+  }
+  try {
+    const existing = await findActiveCard(profile.email);
+    if (existing) {
+      return {
+        available: false,
+        reason: "CARD_ALREADY_SAVED",
+        message: "Save Card is unavailable because you already have a saved card. Remove it first to save a new one.",
+      };
+    }
+  } catch (err) {
+    console.warn("[Wallet] Saved card lookup failed:", err.message);
+    return {
+      available: false,
+      reason: "LOOKUP_FAILED",
+      message: "Save Card is temporarily unavailable. Please try again later.",
+    };
+  }
+  return { available: true, reason: null, message: null };
+};
+
 exports.addCard = async (req, res) => {
   try {
     const userId = req.user?.userId || req.user?.id;
@@ -1378,6 +1409,7 @@ exports.clearNegativeBalance = async (req, res) => {
     const amount = Math.round(Math.abs(balance) * 100) / 100;
     const amountCents = Math.round(amount * 100);
     const profile = (await PGdao.getUserProfile(userId)) || {};
+    const saveCardInfo = await getSaveCardAvailability(profile);
 
     let returnPath = String(req.body?.returnPath || "/");
     if (!returnPath.startsWith("/") || returnPath.startsWith("//")) returnPath = "/";
@@ -1390,6 +1422,8 @@ exports.clearNegativeBalance = async (req, res) => {
     // Must match parseCreditBalanceReference: CREDIT_<userId>_<amountCents>_<timestamp>
     const reference = `CREDIT_${userId}_${amountCents}_${Date.now()}`;
 
+
+
     const checkout = await lk.checkouts.create(
       {
         amountCents,
@@ -1399,6 +1433,7 @@ exports.clearNegativeBalance = async (req, res) => {
           name: `${profile.firstName || ""} ${profile.lastName || ""}`.trim() || "Customer",
           ...(profile.email ? { email: profile.email } : {}),
         },
+        saveCard: saveCardInfo.available,   // NEW
         successUrl: `${origin}${returnPath}?wallet=return&reference=${reference}`,
         cancelUrl: `${origin}${returnPath}`,
       },

@@ -1537,7 +1537,7 @@ exports.getCartPackageInfoDao = (id) => {
   return new Promise((resolve, reject) => {
     const sql = `
       SELECT 
-        SUM((MP.productPrice + MP.packingFee + MP.serviceFee) * CP.qty) AS price, 
+        SUM(MP.packageFee * CP.qty) AS price, 
         SUM(CP.qty) AS count
       FROM cart C, cartpackage CP, marketplacepackages MP
       WHERE C.userId = ? AND C.id = CP.cartId AND CP.packageId = MP.id

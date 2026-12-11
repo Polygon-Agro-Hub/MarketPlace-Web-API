@@ -650,10 +650,10 @@ exports.getCartCouponTotalsDao = async (cartId) => {
   const [pkgRows, itemRows] = await Promise.all([
     runQuery(
       collectionofficer,
-      `SELECT COALESCE(SUM((MP.productPrice + MP.packingFee + MP.serviceFee) * CP.qty), 0) AS price
-         FROM cartpackage CP
-         JOIN marketplacepackages MP ON MP.id = CP.packageId
-        WHERE CP.cartId = ?`,
+      `SELECT COALESCE(SUM(MP.packageFee * CP.qty), 0) AS price
+      FROM cartpackage CP
+      JOIN marketplacepackages MP ON MP.id = CP.packageId
+      WHERE CP.cartId = ?`,
       [cartId]
     ),
     runQuery(
@@ -1410,41 +1410,41 @@ exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
   return new Promise((resolve, reject) => {
 
     const sql = `
-    UPDATE processorders p
-    SET
-      p.total = COALESCE(
-                  (SELECT SUM(oai.normalPrice)
-                   FROM orderadditionalitems oai
-                   WHERE oai.proOrderId = p.id), 0
-                )
-                + COALESCE(
-                  (SELECT mp.productPrice + mp.packingFee + mp.serviceFee
-                   FROM orderpackage op
-                   JOIN marketplacepackages mp ON mp.id = op.packageId
-                   WHERE op.orderId = p.id
-                   LIMIT 1), 0
-                ),
+          UPDATE processorders p
+          SET
+            p.total = COALESCE(
+                        (SELECT SUM(oai.normalPrice)
+                        FROM orderadditionalitems oai
+                        WHERE oai.proOrderId = p.id), 0
+                      )
+                      + COALESCE(
+                        (SELECT mp.packageFee
+                        FROM orderpackage op
+                        JOIN marketplacepackages mp ON mp.id = op.packageId
+                        WHERE op.orderId = p.id
+                        LIMIT 1), 0
+                      ),
 
-      p.fullTotal = COALESCE(
-                      (SELECT SUM(oai.price)
-                       FROM orderadditionalitems oai
-                       WHERE oai.proOrderId = p.id), 0
-                    )
-                    + COALESCE(
-                      (SELECT mp.productPrice + mp.packingFee + mp.serviceFee
-                       FROM orderpackage op
-                       JOIN marketplacepackages mp ON mp.id = op.packageId
-                       WHERE op.orderId = p.id
-                       LIMIT 1), 0
-                    ),
+            p.fullTotal = COALESCE(
+                            (SELECT SUM(oai.price)
+                            FROM orderadditionalitems oai
+                            WHERE oai.proOrderId = p.id), 0
+                          )
+                          + COALESCE(
+                            (SELECT mp.packageFee
+                            FROM orderpackage op
+                            JOIN marketplacepackages mp ON mp.id = op.packageId
+                            WHERE op.orderId = p.id
+                            LIMIT 1), 0
+                          ),
 
-      p.discount = COALESCE(
-                     (SELECT SUM(oai.discount)
-                      FROM orderadditionalitems oai
-                      WHERE oai.proOrderId = p.id), 0
-                   )
-    WHERE p.id = ?;
-    `;
+            p.discount = COALESCE(
+                          (SELECT SUM(oai.discount)
+                            FROM orderadditionalitems oai
+                            WHERE oai.proOrderId = p.id), 0
+                        )
+          WHERE p.id = ?;
+        `;
     const values = [orderId];
 
     connection.query(sql, values, (err, results) => {
@@ -1457,4 +1457,51 @@ exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
       }
     });
   });
+};
+
+// Save a delivery address to the user's Saved Addresses, skipping duplicates
+exports.saveUserAddressIfNew = async (userId, buildingType, data) => {
+  const isApartment = buildingType === 'apartment';
+  const table = isApartment ? 'apartment' : 'house';
+  const clean = (v) => String(v ?? '').trim() || null;
+
+  // columns that decide whether it's the same address
+  const address = {
+    houseNo: clean(data.houseNo),
+    streetName: clean(data.streetName),
+    city: clean(data.city),
+    ...(isApartment && {
+      buildingNo: clean(data.buildingNo),
+      buildingName: clean(data.buildingName),
+      unitNo: clean(data.unitNo),
+      floorNo: clean(data.floorNo),
+    }),
+  };
+
+  // NULLIF treats '' and NULL in old rows as the same
+  const where = Object.keys(address).map(() => "NULLIF(??, '') <=> ?").join(' AND ');
+  const existing = await runQuery(
+    collectionofficer,
+    `SELECT id FROM ?? WHERE customerId = ? AND ${where} LIMIT 1`,
+    [table, userId, ...Object.entries(address).flat()]
+  );
+  if (existing.length) return false;
+
+  await runQuery(collectionofficer, 'INSERT INTO ?? SET ?', [
+    table,
+    {
+      customerId: userId,
+      saveAs: clean(data.saveAs),
+      billingTitle: clean(data.title),
+      billingName: clean(data.fullName),
+      billingPhoneCode1: clean(data.phoneCode1),
+      billingPhone1: clean(data.phone1),
+      billingPhoneCode2: clean(data.phoneCode2),
+      billingPhone2: clean(data.phone2),
+      longitude: data.longitude || null,
+      latitude: data.latitude || null,
+      ...address,
+    },
+  ]);
+  return true;
 };

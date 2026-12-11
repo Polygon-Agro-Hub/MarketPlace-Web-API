@@ -218,12 +218,12 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-        SELECT mp.id, mp.displayName, mp.description, mp.image, (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal
-        FROM marketplacepackages mp
-        LEFT JOIN definepackage dp ON mp.id = dp.packageId
-        WHERE mp.status = 'Enabled' 
-        AND mp.isValid = 1 AND dp.id IS NOT NULL
-        `;
+      SELECT mp.id, mp.displayName, mp.description, mp.image, mp.packageFee AS subTotal
+      FROM marketplacepackages mp
+      LEFT JOIN definepackage dp ON mp.id = dp.packageId
+      WHERE mp.status = 'Enabled' 
+      AND mp.isValid = 1 AND dp.id IS NOT NULL
+    `;
 
     const params = [];
 
@@ -233,7 +233,7 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.description, mp.image
+    GROUP BY mp.id, mp.displayName, mp.description, mp.image, mp.packageFee
     ORDER BY mp.displayName ASC`;
 
     collectionofficer.query(sql, params, (err, results) => {
@@ -652,7 +652,7 @@ exports.getCartPackagesDao = (cartId) => {
         mp.displayName as packageName,
         mp.image,
         mp.description,
-        (mp.productPrice+mp.packingFee+mp.serviceFee) as price,
+        mp.packageFee as price,
         mp.status,
         mp.isValid,
         mp.packageType,
@@ -716,7 +716,7 @@ exports.getCartPackagesDao = (cartId, earliestScheduleDate = null) => {
         mp.displayName as packageName,
         mp.image,
         mp.description,
-        (mp.productPrice+mp.packingFee+mp.serviceFee) as price,
+        mp.packageFee as price,
         mp.status,
         mp.isValid,
         mp.packageType,
@@ -1254,10 +1254,8 @@ exports.searchProductsAndPackagesDao = (searchTerm) => {
         mp.displayName, 
         mp.image, 
         mp.description,
-        mp.productPrice,
-        mp.packingFee,
-        mp.serviceFee,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS subTotal,
+        mp.packageFee,
+        mp.packageFee AS subTotal,
         'package' as type,
         NULL as normalPrice,
         NULL as discountedPrice,
