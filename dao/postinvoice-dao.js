@@ -46,7 +46,7 @@ exports.getInvoiceDetailsDAO = (processOrderId) => {
         oa.buildingName,
         oa.unitNo,
         oa.floorNo,
-        po.deliveryCharge AS deliveryFee,
+        po.curDlvrCharge AS deliveryFee,
         po.curDlvrCharge AS curDlvrCharge
       FROM orders o
       LEFT JOIN processorders po ON o.id = po.orderId
@@ -134,6 +134,7 @@ exports.getBillingDetailsDAO = (orderId) => {
         o.phone1,
         o.buildingType,
         po.couponValue,
+        po.curDlvrCharge AS deliveryFee,
         COALESCE(oh.houseNo, oa.houseNo) AS houseNo,
         COALESCE(oh.streetName, oa.streetName) AS street,
         COALESCE(oh.city, oa.city) AS city
@@ -169,19 +170,21 @@ exports.getPickupCenterDetailsDAO = (centerId) => {
   });
 };
 
-exports.getDeliveryChargeByCityDAO = (city) => {
+// Replaces getDeliveryChargeByCityDAO.
+// The charge is read from the order itself (processorders.curDlvrCharge),
+// not from the deliverycharge table, so later city rate changes don't affect it.
+exports.getOrderDeliveryChargeDAO = (processOrderId) => {
   return new Promise((resolve, reject) => {
     const sql = `
-      SELECT 
+      SELECT
         id,
-        city,
-        charge
-      FROM deliverycharge
-      WHERE city = ?
+        curDlvrCharge AS charge
+      FROM processorders
+      WHERE id = ?
       LIMIT 1
     `;
 
-    collectionofficer.query(sql, [city], (err, results) => {
+    collectionofficer.query(sql, [processOrderId], (err, results) => {
       if (err) {
         return reject(err);
       }

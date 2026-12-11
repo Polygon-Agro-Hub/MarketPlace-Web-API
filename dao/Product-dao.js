@@ -1477,3 +1477,30 @@ exports.getPackageDetailsDao = (packageId) => {
     });
   });
 };
+
+
+// Returns disabled / invalid packages and disabled products currently in the cart
+exports.getCartDisabledItemsDao = async (cartId) => {
+  const pkgSql = `
+    SELECT mp.id AS packageId, mp.displayName AS name, mp.status, mp.isValid
+    FROM cartpackage cp
+    JOIN marketplacepackages mp ON mp.id = cp.packageId
+    WHERE cp.cartId = ?
+      AND (mp.status = 'Disabled' OR mp.isValid = 0)
+  `;
+
+  const prodSql = `
+    SELECT mi.id AS productId, mi.displayName AS name
+    FROM cartadditionalitems cai
+    JOIN marketplaceitems mi ON mi.id = cai.productId
+    WHERE cai.cartId = ?
+      AND mi.isEnable = 0
+  `;
+
+  const [[packages], [products]] = await Promise.all([
+    collectionofficer.promise().query(pkgSql, [cartId]),
+    collectionofficer.promise().query(prodSql, [cartId]),
+  ]);
+
+  return { packages, products };
+};

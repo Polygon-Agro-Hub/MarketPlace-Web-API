@@ -1424,6 +1424,8 @@ exports.clearNegativeBalance = async (req, res) => {
 
 
 
+    const saveCard = Boolean(profile.email);
+
     const checkout = await lk.checkouts.create(
       {
         amountCents,
@@ -1433,7 +1435,7 @@ exports.clearNegativeBalance = async (req, res) => {
           name: `${profile.firstName || ""} ${profile.lastName || ""}`.trim() || "Customer",
           ...(profile.email ? { email: profile.email } : {}),
         },
-        saveCard: saveCardInfo.available,   // NEW
+        saveCard,
         successUrl: `${origin}${returnPath}?wallet=return&reference=${reference}`,
         cancelUrl: `${origin}${returnPath}`,
       },
