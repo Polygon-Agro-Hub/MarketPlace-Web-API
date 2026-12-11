@@ -1978,11 +1978,10 @@ exports.deleteAccountDao = (userId) => {
         await runQuery(conn, "DELETE FROM excludelist WHERE userId = ?", [userId]);
         await runQuery(conn, "DELETE FROM resetpasswordtoken WHERE userId = ?", [userId]);
 
-        // Anonymise user: keep only id, nic, cusId, created_at
+        // Anonymise user: keep only id, nic, cusId, created_at, salesAgent
         await runQuery(
           conn,
           `UPDATE marketplaceusers SET
-             salesAgent = NULL,
              googleId = NULL,
              title = NULL,
              firstName = NULL,
@@ -1991,7 +1990,6 @@ exports.deleteAccountDao = (userId) => {
              phoneCode2 = NULL,
              phoneNumber = NULL,
              phoneNumber2 = NULL,
-             buyerType = NULL,
              email = NULL,
              password = NULL,
              image = NULL,
@@ -2004,10 +2002,10 @@ exports.deleteAccountDao = (userId) => {
              isSubscribe = NULL,
              firstTimeUser = NULL,
              rateofCus = NULL,
-             creditBalance = NULL,
-             creditLimit = NULL,
+             creditBalance = 0.00,
+             creditLimit = 0.00,
              nearesCity = NULL,
-             creditLimitBonusTier = NULL,
+             creditLimitBonusTier = 0.00,
              isActive = 0,
              deletedAt = NOW()
            WHERE id = ?`,
@@ -2089,7 +2087,7 @@ exports.restoreDeletedUser = (userId, user, hashedPassword) => {
     firstTimeUser = 0,
     rateofCus = 'NOR',
     creditBalance = 0.00,
-    creditLimit = 3500.00,
+    creditLimit = ?,
     creditLimitBonusTier = 0.00,
     isActive = 1,
     deletedAt = NULL,
@@ -2116,6 +2114,7 @@ exports.restoreDeletedUser = (userId, user, hashedPassword) => {
       user.companyPhoneCode || null,
       user.companyPhoneNumber || null,
       user.city || null,
+      user.buyerType === "Retail" ? RETAIL_CREDIT_LIMIT : WHOLESALE_CREDIT_LIMIT,
       userId,
     ];
 

@@ -925,6 +925,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
         mp.packageFee AS productPrice,
+        mp.packageFee AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1552,7 +1553,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       op.id AS orderPackageId,
       op.qty AS packageQty,
       mp.displayName,
-      (mp.productPrice + mp.packingFee + mp.serviceFee) AS price,
+      mp.packageFee AS price,
       pt.typeName,
       pd.qty AS itemQty
     FROM orderpackage op
