@@ -46,7 +46,7 @@ exports.getInvoiceDetailsDAO = (processOrderId) => {
         oa.buildingName,
         oa.unitNo,
         oa.floorNo,
-        po.discount AS deliveryFee,
+        po.deliveryCharge AS deliveryFee,
         po.curDlvrCharge AS curDlvrCharge
       FROM orders o
       LEFT JOIN processorders po ON o.id = po.orderId
