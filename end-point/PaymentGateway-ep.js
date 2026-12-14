@@ -8,6 +8,7 @@ const orderPlacementService = require("../services/payment/order-placement.servi
 const RetailOrderDao = require("../dao/RetailOrder-dao");
 const UserDao = require("../dao/user-dao");
 const WalletDao = require("../dao/wallet-dao"); // NEW
+const OrderSubcriptionsEp = require("./OrderSubcriptions-ep");
 const {
   plantcare,
   collectionofficer,
@@ -852,6 +853,13 @@ exports.handleWebhook = async (req, res) => {
       }
 
       return res.status(200).json({ received: true });
+    }
+
+    // Package subscriptions (SUB_...) are placed by their own endpoint, not the cart flow
+    if (OrderSubcriptionsEp.isSubscriptionReference(event.reference)) {
+      const subResult = await OrderSubcriptionsEp.handleSubscriptionWebhookEvent(event);
+      if (subResult.retry) unmarkPaymentProcessed(eventId);
+      return res.status(subResult.statusCode).json(subResult.body);
     }
 
     if (typeof event.reference === "string" && event.reference.startsWith("CNF_")) {

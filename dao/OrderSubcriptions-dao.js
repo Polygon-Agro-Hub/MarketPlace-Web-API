@@ -1,0 +1,111 @@
+const { collectionofficer } = require("../startup/database");
+const QRCode = require("qrcode");
+const uploadFileToS3 = require("../middlewares/s3upload");
+
+const runQuery = (queryable, sql, params = []) =>
+  new Promise((resolve, reject) => {
+    queryable.query(sql, params, (err, results) => (err ? reject(err) : resolve(results)));
+  });
+
+exports.getSubscriptionPackageDao = async (packageId) => {
+  const rows = await runQuery(
+    collectionofficer,
+    `
+      SELECT id, packageType, displayName, packageFee, quarterlyPrice, halfYearPrice, annualPrice,
+        status, isValid
+      FROM marketplacepackages
+      WHERE id = ?
+      LIMIT 1
+    `,
+    [packageId]
+  );
+  return rows[0] || null;
+};
+
+exports.getCompanyCenterIdByCityDao = async (city) => {
+  const rows = await runQuery(
+    collectionofficer,
+    `
+      SELECT coc.companyCenterId AS companycenterId
+      FROM deliverycharge dc
+      INNER JOIN centerowncity coc ON dc.id = coc.cityId
+      WHERE LOWER(dc.city) = LOWER(?)
+      LIMIT 1
+    `,
+    [String(city || "").trim()]
+  );
+  return rows[0]?.companycenterId ?? null;
+};
+
+exports.createOrderSubscriptionWithTransaction = async (
+  connection,
+  { orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount }
+) => {
+  const result = await runQuery(
+    connection,
+    `
+      INSERT INTO ordersubcriptions (
+        orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount
+      ) VALUES (?, ?, ?, ?, ?)
+    `,
+    [orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount]
+  );
+  return result.insertId;
+};
+
+exports.findOrderByTransactionIdWithTransaction = async (connection, transactionId) => {
+  const rows = await runQuery(
+    connection,
+    "SELECT orderId, invNo FROM processorders WHERE transactionId = ? LIMIT 1",
+    [transactionId]
+  );
+  return rows[0] || null;
+};
+
+const generateAndUploadQRCode = async (invNo) => {
+  const qrCodeBuffer = await QRCode.toBuffer(invNo, {
+    errorCorrectionLevel: "H",
+    type: "png",
+    width: 300,
+    margin: 1,
+  });
+  return uploadFileToS3(qrCodeBuffer, `qr-${invNo}.png`, "qrcodes/invoices");
+};
+
+exports.createSubscriptionProcessOrderWithTransaction = async (connection, data) => {
+  const {
+    orderId, transactionId = null, amount, creditPaid, moneyPaid, sheduleDate,
+    isConfirmed, total, fullTotal, deliveryCharge = 0,
+  } = data;
+
+  await runQuery(connection, "CALL `generate_invoice_number`(@new_inv_no)");
+  const [row] = await runQuery(connection, "SELECT @new_inv_no AS inv_no");
+  const invNo = row?.inv_no;
+  if (!invNo) throw new Error("Failed to generate invoice number.");
+
+  const qrCodeUrl = isConfirmed ? await generateAndUploadQRCode(invNo) : null;
+
+  try {
+    const result = await runQuery(
+      connection,
+      `
+        INSERT INTO processorders (
+          orderId, invNo, transactionId, paymentMethod,
+          isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
+          isConfirmed,
+          isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+        ) VALUES (?, @new_inv_no, ?, ?, 1, ?, ?, ?, ?, NULL, ?, ?, ?, 0, NULL, NULL, 0, ?, ?, 0, ?)
+      `,
+      [
+        orderId, transactionId, "Card", amount, creditPaid, moneyPaid, "Ordered", qrCodeUrl, sheduleDate,
+        isConfirmed ? 1 : 0, total, fullTotal, deliveryCharge,
+      ]
+    );
+    return { insertId: result.insertId, invNo, qrCodeUrl, isConfirmed: isConfirmed ? 1 : 0 };
+  } catch (err) {
+    if (err.code === "ER_DUP_ENTRY" && String(err.message).includes("invNo")) {
+      return exports.createSubscriptionProcessOrderWithTransaction(connection, data);
+    }
+    throw err;
+  }
+};
