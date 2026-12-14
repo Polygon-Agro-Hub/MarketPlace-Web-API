@@ -181,6 +181,13 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         po.deliveredTime AS deliveredTime,
          o.sheduleType AS scheduleType,
          (
+           SELECT os.grpStatus
+           FROM ordersubcriptions os
+           WHERE os.orderId = o.id
+           ORDER BY os.id DESC
+           LIMIT 1
+         ) AS recurringStatus,
+         (
            SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
            FROM ordersubcriptions os
            INNER JOIN orderpackage op ON op.orderId = os.orderId
