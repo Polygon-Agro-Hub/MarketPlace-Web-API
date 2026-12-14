@@ -12,6 +12,7 @@ router.get(
 );
 
 router.get("/order-history", authMiddleware, RetailOrderEp.getRetailOrderHistory);
+router.get("/recurring-order/:processOrderId", authMiddleware, RetailOrderEp.getRecurringOrderDetails);
 router.get("/postinvoice/:processOrderId", authMiddleware, PostInvoiceEp.getPostInvoiceDetails);
 router.get("/complaint/:orderId", authMiddleware, RetailOrderEp.getOrderComplaint);
 router.put(
