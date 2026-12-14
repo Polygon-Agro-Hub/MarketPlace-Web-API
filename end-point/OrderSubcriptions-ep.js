@@ -14,7 +14,7 @@ const { collectionofficer } = require("../startup/database");
 const SUBSCRIPTION_REFERENCE_PREFIX = "SUB_";
 const SUBSCRIPTION_RETURN_PATH = "/package-subscription";
 
-const PLAN_PRICE_COLUMN_BY_DELIVERIES = { 52: "annualPrice", 26: "halfYearPrice", 13: "quarterlyPrice" };
+const PLAN_PRICE_COLUMN_BY_DELIVERIES = { 52: "annualPrice", 26: "halfYearPrice", 12: "quarterlyPrice" };
 
 const DAY_CODE_TO_INDEX = { Su: 0, Mo: 1, Tu: 2, We: 3, Th: 4, Fr: 5, Sa: 6 };
 
@@ -256,8 +256,11 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
     const subscriptionId = await SubscriptionDao.createOrderSubscriptionWithTransaction(connection, {
       orderId,
       lastSheduleDate: `${lastSheduleDate} 00:00:00`,
+      allSheduleDates: orderDates, 
       allocatedAmount: grandTotal,
-      usedallocated: grandTotal,
+      usedallocated: isConfirmed ? round2(grandTotal - packagePrice) : grandTotal,
+      packPrice: packagePrice,
+      ordCount: orderDates.length,
       remainOrdCount: orderDates.length - 1,
     });
 

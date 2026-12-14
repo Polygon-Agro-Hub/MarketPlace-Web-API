@@ -3,7 +3,7 @@ const Joi = require("joi");
 const DAY_CODES = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-const SUBSCRIPTION_DELIVERY_COUNTS = [13, 26, 52];
+const SUBSCRIPTION_DELIVERY_COUNTS = [12, 26, 52];
 exports.SUBSCRIPTION_DELIVERY_COUNTS = SUBSCRIPTION_DELIVERY_COUNTS;
 
 const addressSchema = Joi.object({
