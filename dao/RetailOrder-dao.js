@@ -174,6 +174,13 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         po.status AS processStatus,
         po.deliveredTime AS deliveredTime,
          o.sheduleType AS scheduleType,
+         (
+           SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+           FROM ordersubcriptions os
+           INNER JOIN orderpackage op ON op.orderId = os.orderId
+           INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+           WHERE os.orderId = o.id
+         ) AS recurringPackageNames,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -257,6 +264,14 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
               });
 
               const fullTotal = parseFloat(order.fullTotal || 0).toFixed(2);
+              const scheduleType = String(order.scheduleType || 'Recurring');
+              const scheduleTitle = {
+                'Once a week': 'Once a Week',
+                'Twice a week': 'Twice a Week',
+              }[scheduleType] || scheduleType;
+              const recurringTitle = order.recurringPackageNames
+                ? `${order.recurringPackageNames} Recurring Order`
+                : `${scheduleTitle} Recurring Order`;
 
               // canComplain: status Delivered/Picked up AND within 24 hours after deliveredTime
               const deliveredAt = order.deliveredTime ? new Date(order.deliveredTime) : null;
@@ -278,7 +293,8 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 scheduleDate: order.scheduleDate || 'N/A',
                 scheduleTime: order.scheduleTime || 'N/A',
                 delivaryMethod: order.delivaryMethod || 'N/A',
-                scheduleType: order.scheduleType || 'N/A',
+                scheduleType,
+                recurringTitle,
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
                 processStatus: order.processStatus || 'Pending',
