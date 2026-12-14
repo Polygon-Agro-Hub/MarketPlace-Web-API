@@ -80,12 +80,17 @@ exports.getRecurringOrderDetails = async (req, res) => {
       userId,
       Number(processOrderId),
     );
+    const previousOrders =
+      await RetailOrderDao.getRecurringScheduledPreviousOrdersDao(
+        userId,
+        result.sourceOrderId,
+      );
 
     return res.status(200).json({
       status: true,
       message: 'Recurring order details fetched successfully.',
       recurringOrder: result.header,
-      orders: result.orders,
+      orders: previousOrders,
     });
   } catch (err) {
     console.error('Error fetching recurring order details:', err);
