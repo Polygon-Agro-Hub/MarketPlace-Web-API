@@ -37,18 +37,30 @@ exports.getCompanyCenterIdByCityDao = async (city) => {
   return rows[0]?.companycenterId ?? null;
 };
 
+const toDateJsonArray = (dates) =>
+  `[ ${(dates || []).map((d) => JSON.stringify(String(d).trim().slice(0, 10))).join(", ")} ]`;
+
 exports.createOrderSubscriptionWithTransaction = async (
   connection,
-  { orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount }
+  { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount }
 ) => {
   const result = await runQuery(
     connection,
     `
       INSERT INTO ordersubcriptions (
-        orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount
-      ) VALUES (?, ?, ?, ?, ?)
+        orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `,
-    [orderId, lastSheduleDate, allocatedAmount, usedallocated, remainOrdCount]
+    [
+      orderId,
+      lastSheduleDate,
+      toDateJsonArray(allSheduleDates),
+      allocatedAmount,
+      usedallocated,
+      packPrice,
+      ordCount,
+      remainOrdCount,
+    ]
   );
   return result.insertId;
 };
