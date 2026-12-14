@@ -191,7 +191,7 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       const existing = await SubscriptionDao.findOrderByTransactionIdWithTransaction(connection, paymentId);
       if (existing) {
         await rollbackTx(connection);
-        return { orderId: existing.orderId, invoiceNumber: existing.invNo, newBalance: null };
+        return { orderId: existing.orderId, invoiceNumber: existing.invNo, isConfirmed: existing.isConfirmed ? 1 : 0, newBalance: null };
       }
     }
 
@@ -303,6 +303,7 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       orderId,
       processOrderId: processOrder.insertId,
       invoiceNumber: processOrder.invNo,
+      isConfirmed: processOrder.isConfirmed,
       subscriptionId,
       newBalance: deduction?.newBalance ?? null,
     };
@@ -547,8 +548,11 @@ exports.getSubscriptionOrderStatus = async (req, res) => {
       res.status(200).json({ status: true, isCompleted: false, sessionStatus });
 
     if (pendingSession.status === "COMPLETED" && pendingSession.orderId) {
-      const summary = await PGdao.getOrderStatusSummary(pendingSession.orderId);
-      return completed(pendingSession.orderId, { invoiceNumber: summary?.invoiceNumber || null });
+      const summary = await SubscriptionDao.getSubscriptionOrderSummaryDao(pendingSession.orderId);
+      return completed(pendingSession.orderId, {
+        invoiceNumber: summary?.invoiceNumber || null,
+        isConfirmed: summary?.isConfirmed ? 1 : 0,
+      });
     }
     if (pendingSession.status !== "PENDING") return notCompleted(pendingSession.status);
 
@@ -580,6 +584,7 @@ exports.getSubscriptionOrderStatus = async (req, res) => {
           const result = await fulfillPaidSubscription(pendingSession, paymentId);
           return completed(result.orderId, {
             invoiceNumber: result.invoiceNumber,
+            isConfirmed: result.isConfirmed,
             newBalance: result.newBalance,
           });
         }

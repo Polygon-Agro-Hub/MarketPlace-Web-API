@@ -53,10 +53,19 @@ exports.createOrderSubscriptionWithTransaction = async (
   return result.insertId;
 };
 
+exports.getSubscriptionOrderSummaryDao = async (orderId) => {
+  const rows = await runQuery(
+    collectionofficer,
+    "SELECT invNo AS invoiceNumber, isConfirmed FROM processorders WHERE orderId = ? ORDER BY id ASC LIMIT 1",
+    [orderId]
+  );
+  return rows[0] || null;
+};
+
 exports.findOrderByTransactionIdWithTransaction = async (connection, transactionId) => {
   const rows = await runQuery(
     connection,
-    "SELECT orderId, invNo FROM processorders WHERE transactionId = ? LIMIT 1",
+    "SELECT orderId, invNo, isConfirmed FROM processorders WHERE transactionId = ? LIMIT 1",
     [transactionId]
   );
   return rows[0] || null;
