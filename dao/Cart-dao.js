@@ -876,6 +876,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
       discount,
       deliveryCharge,
       isDeferredCardPayment,   // card chosen, but scheduled after the earliest possible date
+      generateQr
     } = processOrderData;
 
     const formatPaymentMethod = (method) => {
@@ -924,7 +925,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
           return;
         }
 
-        generateAndUploadQRCode(invNo)
+        (generateQr === false ? Promise.resolve(null) : generateAndUploadQRCode(invNo))
           .then(qrCodeUrl => {
             const formattedPaymentMethod = formatPaymentMethod(paymentMethod);
 
@@ -1018,7 +1019,64 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
     });
   });
 };
+// One ordersubcriptions row per recurring order
+exports.createOrderSubscriptionWithTransaction = (connection, { orderId, scheduleDates }) => {
+  const total = scheduleDates.length;
+  const last = scheduleDates[total - 1];
 
+  return runQuery(
+    connection,
+    `INSERT INTO ordersubcriptions
+       (orderId, lastSheduleDate, allSheduleDates, ordCount, remainOrdCount, grpStatus)
+     VALUES (?, ?, ?, ?, ?, 'Active')`,
+    [
+      orderId,
+      last,                         // 'YYYY-MM-DD' -> TIMESTAMP
+      JSON.stringify(scheduleDates),// ["2026-12-17","2026-12-24",...]
+      total,
+      Math.max(total - 1, 0),       // first order is already in processorders
+    ]
+  );
+};
+
+
+// Atomically claim one random unsent giveaway voucher (safe under concurrent orders)
+exports.claimRandomGiveawayVoucher = async () => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rows = await runQuery(
+      collectionofficer,
+      `SELECT * FROM coupon
+        WHERE category = 'Giveaway'
+          AND COALESCE(usedCount, 0) = 0
+          AND COALESCE(isSended, 0) = 0
+          AND COALESCE(status, '') <> 'Disabled'
+          AND (endDate IS NULL OR endDate >= NOW())
+        ORDER BY RAND()
+        LIMIT 1`
+    );
+    if (!rows.length) return null;
+
+    const res = await runQuery(
+      collectionofficer,
+      `UPDATE coupon SET isSended = 1 WHERE id = ? AND COALESCE(isSended, 0) = 0`,
+      [rows[0].id]
+    );
+    if (res.affectedRows > 0) return rows[0]; // we own it
+  }
+  return null;
+};
+
+exports.releaseGiveawayVoucher = (couponId) =>
+  runQuery(collectionofficer, `UPDATE coupon SET isSended = 0 WHERE id = ?`, [couponId]);
+
+exports.getUserEmailInfo = async (userId) => {
+  const rows = await runQuery(
+    collectionofficer,
+    `SELECT firstName, lastName, email FROM marketplaceusers WHERE id = ? LIMIT 1`,
+    [userId]
+  );
+  return rows[0] || null;
+};
 
 exports.deductUserCreditWithTransaction = (connection, userId, creditPaid) => {
   return new Promise((resolve, reject) => {
