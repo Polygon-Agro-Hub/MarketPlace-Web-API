@@ -30,16 +30,24 @@ exports.getRetailOrderHistory = async (req, res) => {
   try {
     const { userId } = req.user;
     const filter = req.query.filter || 'this-week';
+    const scheduleType = req.query.scheduleType || 'one-time';
     const page = parseInt(req.query.page || '1', 10);
     const limit = parseInt(req.query.limit || '10', 10);
+
+    if (!['one-time', 'recurring'].includes(scheduleType)) {
+      return res.status(400).json({
+        status: false,
+        message: 'Invalid scheduleType parameter. Use one-time or recurring.',
+      });
+    }
 
     // Basic guards
     if (isNaN(page) || page < 1) return res.status(400).json({ status: false, message: 'Invalid page parameter.' });
     if (isNaN(limit) || limit < 1) return res.status(400).json({ status: false, message: 'Invalid limit parameter.' });
 
-    console.log(`Fetching order history — userId: ${userId}, filter: ${filter}, page: ${page}, limit: ${limit}`);
+    console.log(`Fetching order history — userId: ${userId}, scheduleType: ${scheduleType}, filter: ${filter}, page: ${page}, limit: ${limit}`);
 
-    const result = await RetailOrderDao.getRetailOrderHistoryDao(userId, filter, page, limit);
+    const result = await RetailOrderDao.getRetailOrderHistoryDao(userId, filter, scheduleType, page, limit);
 
     res.status(200).json({
       status: true,

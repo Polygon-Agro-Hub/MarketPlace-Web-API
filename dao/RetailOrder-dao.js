@@ -122,13 +122,17 @@ exports.getRetailCartDao = (userId) => {
   });
 };
 
-const getRetailOrderHistoryDao = async (userId, filter, page = 1, limit = 10) => {
+const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time', page = 1, limit = 10) => {
   return new Promise((resolve, reject) => {
     if (!userId) {
       return reject('Invalid userId');
     }
 
     let whereClause = ` WHERE o.userId = ?`;
+    const scheduleTypeClause = scheduleType === 'recurring'
+      ? ` AND o.sheduleType <> 'One Time'`
+      : ` AND o.sheduleType = 'One Time'`;
+    whereClause += scheduleTypeClause;
 
     if (filter === 'this-week') {
       whereClause += ` AND o.createdAt >= DATE_SUB(CURDATE(), INTERVAL WEEKDAY(CURDATE()) DAY) 
@@ -169,6 +173,7 @@ const getRetailOrderHistoryDao = async (userId, filter, page = 1, limit = 10) =>
         po.isFinalized AS isFinalized,
         po.status AS processStatus,
         po.deliveredTime AS deliveredTime,
+         o.sheduleType AS scheduleType,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -273,6 +278,7 @@ const getRetailOrderHistoryDao = async (userId, filter, page = 1, limit = 10) =>
                 scheduleDate: order.scheduleDate || 'N/A',
                 scheduleTime: order.scheduleTime || 'N/A',
                 delivaryMethod: order.delivaryMethod || 'N/A',
+                scheduleType: order.scheduleType || 'N/A',
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
                 processStatus: order.processStatus || 'Pending',
