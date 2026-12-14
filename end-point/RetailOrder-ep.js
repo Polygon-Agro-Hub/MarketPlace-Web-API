@@ -64,6 +64,38 @@ exports.getRetailOrderHistory = async (req, res) => {
   }
 };
 
+exports.getRecurringOrderDetails = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { processOrderId } = req.params;
+
+    if (!processOrderId || Number.isNaN(Number(processOrderId))) {
+      return res.status(400).json({
+        status: false,
+        message: 'Invalid recurring order ID.',
+      });
+    }
+
+    const result = await RetailOrderDao.getRecurringOrderDetailsDao(
+      userId,
+      Number(processOrderId),
+    );
+
+    return res.status(200).json({
+      status: true,
+      message: 'Recurring order details fetched successfully.',
+      recurringOrder: result.header,
+      orders: result.orders,
+    });
+  } catch (err) {
+    console.error('Error fetching recurring order details:', err);
+    return res.status(404).json({
+      status: false,
+      message: err.message || 'Recurring order not found.',
+    });
+  }
+};
+
 exports.getOrderComplaint = async (req, res) => {
   try {
     const { userId } = req.user;

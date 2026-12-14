@@ -325,6 +325,83 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
   });
 };
 
+const getRecurringOrderDetailsDao = (userId, processOrderId) =>
+  new Promise((resolve, reject) => {
+    const headerQuery = `
+      SELECT
+        o.id AS sourceOrderId,
+        o.sheduleType AS scheduleType,
+        o.selectedDays AS selectedDays,
+        o.sheduleTime AS scheduleTime,
+        o.delivaryMethod AS deliveryType,
+        o.validityPeriod AS validityPeriod,
+        os.grpStatus AS groupStatus,
+        os.lastSheduleDate AS ordersUntil,
+        (
+          SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+          FROM ordersubcriptions packageSubscription
+          INNER JOIN orderpackage op ON op.orderId = packageSubscription.orderId
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE packageSubscription.orderId = o.id
+        ) AS packageNames
+      FROM processorders po
+      INNER JOIN orders o ON o.id = po.orderId
+      LEFT JOIN ordersubcriptions os ON os.orderId = o.id
+      WHERE po.id = ?
+        AND o.userId = ?
+        AND o.sheduleType <> 'One Time'
+      LIMIT 1
+    `;
+
+    collectionofficer.query(headerQuery, [processOrderId, userId], (headerErr, headerRows) => {
+      if (headerErr) return reject(`Error fetching recurring order details: ${headerErr}`);
+      if (!headerRows.length) return reject('Recurring order not found');
+
+      const header = headerRows[0];
+      const previousOrdersQuery = `
+        SELECT
+          po.id AS orderId,
+          po.sheduleDate AS scheduleDate,
+          po.createdAt AS createdAt,
+          o.sheduleTime AS scheduleTime,
+          o.delivaryMethod AS deliveryType,
+          po.fulltotal AS fullTotal,
+          po.invNo AS invoiceNo,
+          po.status AS processStatus,
+          po.isFinalized AS isFinalized
+        FROM processorders po
+        INNER JOIN orders o ON o.id = po.orderId
+        WHERE po.orderId = ?
+          AND o.userId = ?
+          AND o.sheduleType <> 'One Time'
+        ORDER BY po.sheduleDate DESC, po.createdAt DESC
+      `;
+
+      collectionofficer.query(
+        previousOrdersQuery,
+        [header.sourceOrderId, userId],
+        (ordersErr, orderRows) => {
+          if (ordersErr) return reject(`Error fetching scheduled recurring orders: ${ordersErr}`);
+
+          const scheduleType = String(header.scheduleType || 'Recurring');
+          resolve({
+            header: {
+              displayName: header.packageNames || null,
+              scheduleType,
+              selectedDays: header.selectedDays || [],
+              scheduleTime: header.scheduleTime || 'N/A',
+              deliveryType: header.deliveryType || 'Delivery',
+              status: header.groupStatus || 'Active',
+              validityPeriod: header.validityPeriod || null,
+              ordersUntil: header.ordersUntil || null,
+            },
+            orders: orderRows,
+          });
+        },
+      );
+    });
+  });
+
 const getOrderComplaintDao = (userId, orderId) =>
   new Promise((resolve, reject) => {
     const sql = `
@@ -2284,6 +2361,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
 module.exports = {
   getRetailOrderByIdDao,
   getRetailOrderHistoryDao,
+  getRecurringOrderDetailsDao,
   getRetailOrderInvoiceByOrderIdDao,
   getOrderPackageDetailsDao, // Include the existing function
   getOrderAdditionalItemsDao,
