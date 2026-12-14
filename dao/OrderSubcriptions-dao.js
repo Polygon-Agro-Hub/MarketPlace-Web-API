@@ -40,6 +40,15 @@ exports.getCompanyCenterIdByCityDao = async (city) => {
 const toDateJsonArray = (dates) =>
   `[ ${(dates || []).map((d) => JSON.stringify(String(d).trim().slice(0, 10))).join(", ")} ]`;
 
+exports.markOrderAsSubscriptionWithTransaction = async (connection, orderId) => {
+  const result = await runQuery(
+    connection,
+    "UPDATE orders SET ordType = ? WHERE id = ?",
+    ["Subscription", orderId]
+  );
+  if (!result.affectedRows) throw new Error("Failed to set the subscription order type");
+};
+
 exports.createOrderSubscriptionWithTransaction = async (
   connection,
   { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount }

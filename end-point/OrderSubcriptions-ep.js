@@ -218,6 +218,7 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       isFinalizeImdt: 0,
     });
     if (!orderId) throw new Error("Failed to create order");
+    await SubscriptionDao.markOrderAsSubscriptionWithTransaction(connection, orderId);
 
     await CartDao.createOrderAddressWithTransaction(
       connection,
