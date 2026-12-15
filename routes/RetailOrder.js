@@ -66,4 +66,10 @@ router.post(
     RetailOrderEp.pauseOrderDates
 );
 
+router.put(
+    "/cancel-subscription",
+    authMiddleware,
+    RetailOrderEp.cancelSubscription
+);
+
 module.exports = router;

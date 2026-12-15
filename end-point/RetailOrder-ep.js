@@ -992,3 +992,42 @@ exports.pauseOrderDates = async (req, res) => {
     });
   }
 };
+
+exports.cancelSubscription = async (req, res) => {
+  const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
+  console.log("Endpoint hit:", fullUrl);
+
+  try {
+    const { userId } = req.user;
+    const { orderId } = req.body;
+    const cancelFee = 2000.00;
+
+    console.log("Received cancel request:", { userId, orderId, cancelFee });
+
+    if (!orderId) {
+      return res.status(400).json({
+        status: false,
+        message: "orderId is required.",
+      });
+    }
+
+    const result = await RetailOrderDao.cancelSubscriptionByOrderId({
+      orderId,
+      cancelFee,
+    });
+
+    console.log("Cancel result:", result);
+
+    res.status(200).json({
+      status: true,
+      message: "Subscription cancelled successfully.",
+      data: result,
+    });
+  } catch (err) {
+    console.error("Error cancelling subscription:", err);
+    res.status(500).json({
+      status: false,
+      error: "An error occurred while cancelling the subscription.",
+    });
+  }
+};

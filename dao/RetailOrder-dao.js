@@ -2505,6 +2505,32 @@ const hasPausedDates = (orderId) => {
   });
 };
 
+const cancelSubscriptionByOrderId = ({ orderId, cancelFee = 200.00 }) => {
+  return new Promise((resolve, reject) => {
+    if (!orderId) {
+      return reject("orderId is required");
+    }
+
+    const sql = `
+      UPDATE ordersubcriptions
+      SET grpStatus = 'Cancelled',
+          cancelFee = ?
+      WHERE orderId = ?
+        AND grpStatus = 'Active'
+    `;
+
+    collectionofficer.query(sql, [toNum(cancelFee), orderId], (err, result) => {
+      if (err) return reject(err);
+
+      if (result.affectedRows === 0) {
+        return reject(`No active subscription found for orderId: ${orderId}`);
+      }
+
+      resolve(result);
+    });
+  });
+};
+
 // Export the DAO
 module.exports = {
   getRetailOrderByIdDao,
@@ -2534,4 +2560,5 @@ module.exports = {
   getPausableDatesDao,
  insertOrderPausedDates,
  hasPausedDates,
+ cancelSubscriptionByOrderId
 };
