@@ -478,6 +478,10 @@ exports.checkCouponAvalability = async (req, res) => {
         return fail(400, "The coupon has already reached its maximum number of uses.");
       }
       if (usage.userUsed > 0) return fail(400, "You have already redeemed this voucher.");
+    } else if (couponData.category === 'Giveaway') {
+      if (usage.userUsed > 0 || (Number(couponData.usedCount) || 0) > 0) {
+        return fail(400, "You have already used this voucher.");
+      }
     }
 
     const isPercentage = couponData.type === 'Percentage';
