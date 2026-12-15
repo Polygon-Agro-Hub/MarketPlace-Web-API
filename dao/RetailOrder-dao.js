@@ -345,6 +345,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
     const headerQuery = `
       SELECT
         o.id AS sourceOrderId,
+        o.ordType AS ordType,
         o.sheduleType AS scheduleType,
         o.selectedDays AS selectedDays,
         o.sheduleTime AS scheduleTime,
@@ -368,8 +369,8 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         AND TRIM(COALESCE(o.sheduleType, '')) <> ''
         AND EXISTS (
           SELECT 1
-          FROM ordersubcriptions recurringSubscription
-          WHERE recurringSubscription.orderId = o.id
+          FROM ordersubcriptions
+          WHERE ordersubcriptions.orderId = o.id
         )
       LIMIT 1
     `;
@@ -384,6 +385,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         sourceOrderId: header.sourceOrderId,
         header: {
           displayName: header.packageNames || null,
+          ordType: header.ordType || null,
           scheduleType,
           selectedDays: header.selectedDays || [],
           scheduleTime: header.scheduleTime || 'N/A',
