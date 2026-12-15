@@ -1944,6 +1944,7 @@ const POPUP_UTC_OFFSET = "+05:30";
 
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
+const POPUP_IGNORE_TIME_WINDOW = true;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;
@@ -2162,7 +2163,12 @@ const getPendingConfirmationOrderDao = async (
   const openSeconds = POPUP_OPEN_HOUR * 3600;
   const closeSeconds = POPUP_CLOSE_HOUR * 3600;
 
-  if (nowSeconds < openSeconds || nowSeconds >= closeSeconds) return null;
+  if (
+    !POPUP_IGNORE_TIME_WINDOW &&
+    (nowSeconds < openSeconds || nowSeconds >= closeSeconds)
+  ) {
+    return null;
+  }
 
   const today = getColomboDateString(now, 0);
 
@@ -2170,8 +2176,8 @@ const getPendingConfirmationOrderDao = async (
 
   const sheduleDatePackage = getColomboDateString(now, 3);
 
-  const openAt = colomboTimeToDate(today, POPUP_OPEN_HOUR);
-  const closeAt = colomboTimeToDate(today, POPUP_CLOSE_HOUR);
+  const openAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 0 : POPUP_OPEN_HOUR);
+  const closeAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 24 : POPUP_CLOSE_HOUR);
 
   const [rows] = await collectionofficer.promise().query(
     `
@@ -2581,10 +2587,6 @@ const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, us
   };
 };
 
-// Confirm or cancel a subscription delivery: inserts its processorders row (+ packages) and
-// updates ordersubcriptions.
-//  confirm: QR code, isConfirmed = 1, remainOrdCount - 1, usedallocated - packPrice
-//  cancel : status 'Cancelled', no QR code, remainOrdCount - 1 (usedallocated not changed)
 const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confirmed }) => {
   return withTransaction(async (conn) => {
     const { subscription, existingProcessOrderId, template } = await loadSubscriptionDelivery(conn, {
