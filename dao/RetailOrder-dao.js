@@ -353,12 +353,12 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         os.grpStatus AS groupStatus,
         os.lastSheduleDate AS ordersUntil,
         (
-          SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-          FROM ordersubcriptions packageSubscription
-          INNER JOIN orderpackage op ON op.orderId = packageSubscription.orderId
-          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE packageSubscription.orderId = o.id
-        ) AS packageNames
+  SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+  FROM processorders ppo
+  INNER JOIN orderpackage op ON op.orderId = ppo.id
+  INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+  WHERE ppo.orderId = o.id
+) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
       LEFT JOIN ordersubcriptions os ON os.orderId = o.id
