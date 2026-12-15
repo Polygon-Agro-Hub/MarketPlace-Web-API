@@ -751,6 +751,10 @@ const evaluateCoupon = async (
     if (userUsed > 0) {
       throw new CouponError("You have already redeemed this voucher.", "VOUCHER_ALREADY_USED");
     }
+  } else if (coupon.category === "Giveaway") {
+    if (userUsed > 0 || (Number(coupon.usedCount) || 0) > 0) {
+      throw new CouponError("You have already used this voucher.", "COUPON_GIVEAWAY_ALREADY_USED");
+    }
   }
 
   // Minimum purchase, measured on the WHOLE cart (packages + products),
@@ -836,6 +840,20 @@ exports.reserveCouponWithTransaction = async (
     );
     if (result.affectedRows === 0) {
       throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
+
+  }
+
+  if (coupon.category === "Giveaway") {
+    const result = await runQuery(
+      connection,
+      `UPDATE coupon
+        SET usedCount = COALESCE(usedCount, 0) + 1
+      WHERE id = ? AND COALESCE(usedCount, 0) = 0`,
+      [coupon.id]
+    );
+    if (result.affectedRows === 0) {
+      throw new CouponError("You have already used this voucher.", "COUPON_GIVEAWAY_ALREADY_USED");
     }
   }
 

@@ -144,6 +144,14 @@ const prepareSubscriptionOrder = async (userId, value) => {
   if (creditPaid > walletBalance + 0.01) {
     throw new SubscriptionError(400, "Insufficient credit balance", "INSUFFICIENT_CREDIT");
   }
+  // Polygon Wallet pays the full subscription or nothing (no wallet + card split)
+  if (creditPaid > 0 && !sameAmount(creditPaid, planTotal)) {
+    throw new SubscriptionError(
+      400,
+      "The Polygon Wallet can only be used when it covers the full subscription amount.",
+      "WALLET_PARTIAL_NOT_ALLOWED"
+    );
+  }
   if (value.moneyPaid && !sameAmount(value.moneyPaid, moneyPaid)) {
     throw new SubscriptionError(400, "creditPaid and moneyPaid must add up to the grand total");
   }
@@ -215,7 +223,7 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       latitude: address.geoLatitude ?? null,
       longitude: address.geoLongitude ?? null,
       companycenterId: parseInt(companycenterId, 10) || null,
-      isFinalizeImdt: 0,
+      isFinalizeImdt: 1, // pre-made package, finalized immediately
     });
     if (!orderId) throw new Error("Failed to create order");
     await SubscriptionDao.markOrderAsSubscriptionWithTransaction(connection, orderId);
@@ -236,12 +244,15 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       address.buildingType
     );
 
+    const orderCreditPaid = grandTotal > 0 ? round2(packagePrice * (creditPaid / grandTotal)) : 0;
+    const orderMoneyPaid = round2(packagePrice - orderCreditPaid);
+
     const processOrder = await SubscriptionDao.createSubscriptionProcessOrderWithTransaction(connection, {
       orderId,
       transactionId: paymentId,
-      amount: grandTotal,
-      creditPaid,
-      moneyPaid,
+      amount: packagePrice,
+      creditPaid: orderCreditPaid,
+      moneyPaid: orderMoneyPaid,
       sheduleDate: orderDates[0],
       isConfirmed,
       total: packagePrice,

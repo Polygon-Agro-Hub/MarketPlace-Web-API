@@ -3,6 +3,8 @@ const {
   collectionofficer,
 } = require("../startup/database");
 const CartDao = require("./Cart-dao");
+const QRCode = require("qrcode");
+const uploadFileToS3 = require("../middlewares/s3upload");
 
 exports.getRetailCartDao = (userId) => {
   return new Promise((resolve, reject) => {
@@ -172,7 +174,9 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         po.sheduleDate AS scheduleDate,
         po.createdAt AS createdAt,
         o.sheduleTime AS scheduleTime,
+          o.selectedDays AS selectedDays,
         o.delivaryMethod AS delivaryMethod,
+        o.ordType AS ordType,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
         po.invNo AS invoiceNo,
@@ -187,12 +191,11 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
            ORDER BY os.id DESC
            LIMIT 1
          ) AS recurringStatus,
-         (
+                  (
            SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-           FROM ordersubcriptions os
-           INNER JOIN orderpackage op ON op.orderId = os.orderId
+           FROM orderpackage op
            INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-           WHERE os.orderId = o.id
+           WHERE op.orderId = po.id
          ) AS recurringPackageNames,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
@@ -307,7 +310,10 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 scheduleTime: order.scheduleTime || 'N/A',
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
+                ordType: order.ordType || null,
                 recurringTitle,
+                recurringPackageNames: order.recurringPackageNames || null,
+                selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
                 processStatus: order.processStatus || 'Pending',
@@ -343,6 +349,9 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
     const headerQuery = `
       SELECT
         o.id AS sourceOrderId,
+        os.orderId,
+        os.id AS subscriptionId,
+        o.ordType AS ordType,
         o.sheduleType AS scheduleType,
         o.selectedDays AS selectedDays,
         o.sheduleTime AS scheduleTime,
@@ -351,12 +360,12 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         os.grpStatus AS groupStatus,
         os.lastSheduleDate AS ordersUntil,
         (
-          SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-          FROM ordersubcriptions packageSubscription
-          INNER JOIN orderpackage op ON op.orderId = packageSubscription.orderId
-          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE packageSubscription.orderId = o.id
-        ) AS packageNames
+  SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+  FROM processorders ppo
+  INNER JOIN orderpackage op ON op.orderId = ppo.id
+  INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+  WHERE ppo.orderId = o.id
+) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
       LEFT JOIN ordersubcriptions os ON os.orderId = o.id
@@ -366,8 +375,8 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         AND TRIM(COALESCE(o.sheduleType, '')) <> ''
         AND EXISTS (
           SELECT 1
-          FROM ordersubcriptions recurringSubscription
-          WHERE recurringSubscription.orderId = o.id
+          FROM ordersubcriptions
+          WHERE ordersubcriptions.orderId = o.id
         )
       LIMIT 1
     `;
@@ -382,6 +391,9 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         sourceOrderId: header.sourceOrderId,
         header: {
           displayName: header.packageNames || null,
+          subscriptionId: header.subscriptionId || null,
+          orderId: header.orderId || null,
+          ordType: header.ordType || null,
           scheduleType,
           selectedDays: header.selectedDays || [],
           scheduleTime: header.scheduleTime || 'N/A',
@@ -1648,7 +1660,7 @@ const DASH_RETAIL_SERVICE_FEE = 180;
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
 
-const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
+const getOrderConfirmationDao = async (processOrderId, userId, buyerType, options = {}) => {
   if (!processOrderId || !userId) {
     throw new Error("Invalid processOrderId or userId");
   }
@@ -1663,7 +1675,9 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       o.delivaryMethod, o.buildingType, o.centerId,
       o.title, o.fullName, o.phonecode1, o.phone1, o.phonecode2, o.phone2,
       o.sheduleTime, po.isCoupon, po.couponType, po.couponValue, po.deliveryCharge,
-      o.orderApp,
+      o.orderApp, o.ordType,
+      (SELECT os.packPrice FROM ordersubcriptions os WHERE os.orderId = o.id LIMIT 1) AS subscriptionPackPrice,
+      (SELECT DATE_FORMAT(DATE_ADD(os.lastSheduleDate, INTERVAL 1 DAY), '%Y-%m-%d') FROM ordersubcriptions os WHERE os.orderId = o.id LIMIT 1) AS subscriptionEndDate,
       DATE_FORMAT(DATE_ADD(o.createdAt, INTERVAL 330 MINUTE), '%M %e, %Y') AS placedDate,
       DATE_FORMAT(DATE_ADD(o.createdAt, INTERVAL 330 MINUTE), '%l:%i %p') AS placedTime,
       po.id AS processOrderId, po.invNo, po.status, po.paymentMethod, po.isPaid,
@@ -1682,9 +1696,25 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
   if (!orderRows.length) return null;
   const order = orderRows[0];
 
+  if (options.asNewDelivery) {
+    Object.assign(order, {
+      isPaid: 0,
+      isConfirmed: 0,
+      creditPaid: 0,
+      moneyPaid: 0,
+      originalAmount: 0,
+      isCoupon: 0,
+      couponType: null,
+      couponValue: 0,
+    });
+  }
+
   const isPickup = (order.delivaryMethod || "").toLowerCase() === "pickup";
   const isFreeDelivery =
     !!order.isCoupon && /free\s*deliv/i.test(order.couponType || "");
+
+  // Subscription deliveries are prepaid at the plan price (ordersubcriptions.packPrice)
+  const isSubscription = order.ordType === "Subscription";
 
   // ---------- 2. Packages (price = marketplacepackages live) ----------
   const [pkgRows] = await db.query(
@@ -1711,7 +1741,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
     if (!groupedPackages.has(row.orderPackageId)) {
       groupedPackages.set(row.orderPackageId, {
         name: row.displayName,
-        price: round2(toNum(row.price)),
+        price: round2(toNum(isSubscription ? order.subscriptionPackPrice : row.price)),
         qty: parseInt(row.packageQty, 10) || 1,
         items: [],
       });
@@ -1874,7 +1904,16 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
   const placedAt = `${order.placedTime} on ${order.placedDate}`;
 
   // ---------- 7. Response (frontend OrderConfirmationData match) ----------
-  const summary = {
+  const summary = isSubscription ? {
+    fulfillmentType: "delivery",
+    paymentType: "PREPAID",
+    isSubscription: true,
+    packageName: packages[0]?.name,
+    packagesTotal,
+    deliveryFee: 0,
+    total: packagesTotal,
+    subscriptionEndDate: order.subscriptionEndDate || null,
+  } : {
     fulfillmentType: isPickup ? "pickup" : "delivery",
     paymentType,
     ...(packagesTotal > 0 && { packagesTotal }),
@@ -1918,7 +1957,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
       pickupCenter,
       packages,
       additionalItems,
-      itemsSaved: discount,
+      itemsSaved: isSubscription ? 0 : discount,
     },
   };
 };
@@ -1928,6 +1967,7 @@ const POPUP_UTC_OFFSET = "+05:30";
 
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
+const POPUP_IGNORE_TIME_WINDOW = true;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;
@@ -1972,6 +2012,210 @@ const getColomboDateString = (now = new Date(), addDays = 0) => {
 const colomboTimeToDate = (dateStr, hour) =>
   new Date(`${dateStr}T${pad2(hour)}:00:00${POPUP_UTC_OFFSET}`);
 
+const generateAndUploadInvoiceQRCode = async (invNo) => {
+  const qrCodeBuffer = await QRCode.toBuffer(invNo, {
+    errorCorrectionLevel: "H",
+    type: "png",
+    width: 300,
+    margin: 1,
+  });
+  return uploadFileToS3(qrCodeBuffer, `qr-${invNo}.png`, "qrcodes/invoices");
+};
+
+const SUBSCRIPTION_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const formatScheduleLabel = (dateStr) =>
+  new Date(`${dateStr}T00:00:00Z`).toLocaleDateString("en-US", {
+    timeZone: "UTC",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
+
+const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate = null) => {
+  const [rows] = await collectionofficer.promise().query(
+    `
+      SELECT
+        o.id AS orderId,
+        o.ordType,
+        os.id AS subscriptionId,
+        x.d AS sheduleDate,
+        (
+          SELECT p.id FROM processorders p
+          WHERE p.orderId = o.id AND DATE(p.sheduleDate) = x.d
+          ORDER BY p.id ASC
+          LIMIT 1
+        ) AS processOrderId
+      FROM orders o
+      JOIN ordersubcriptions os ON os.orderId = o.id
+      JOIN (
+        SELECT CAST(? AS CHAR(10)) AS d, 'pkg' AS k
+        UNION ALL
+        SELECT CAST(? AS CHAR(10)) AS d, 'ala' AS k
+      ) x ON (
+        (x.k = 'pkg' AND (o.ordType = 'Subscription' OR o.isPackage = 1))
+        OR (x.k = 'ala' AND o.ordType <> 'Subscription' AND o.isPackage = 0)
+      )
+      WHERE o.userId = ?
+        AND (o.ordType = 'Subscription' OR (o.ordType = 'Regular' AND o.sheduleType <> 'One Time'))
+        AND x.d IS NOT NULL
+        AND DATE(os.lastSheduleDate) >= x.d
+        AND os.allSheduleDates LIKE CONCAT('%"', x.d, '"%')
+        AND NOT EXISTS (
+          SELECT 1 FROM orderpauseddates pod
+          WHERE pod.orderId = o.id AND DATE(pod.pauseDate) = x.d
+        )
+      ORDER BY o.id ASC
+    `,
+    [packageDate, alaCarteDate, userId]
+  );
+  return rows;
+};
+
+const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userId, forUpdate = false }) => {
+  if (!SUBSCRIPTION_DATE_RE.test(String(sheduleDate || ""))) {
+    throw codedError("NOT_FOUND", "Invalid schedule date");
+  }
+
+  const [subs] = await queryable.query(
+    `
+      SELECT os.id, os.packPrice, os.allSheduleDates,
+             DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS lastSheduleDate,
+             o.ordType
+      FROM ordersubcriptions os
+      JOIN orders o ON o.id = os.orderId
+      WHERE os.orderId = ? AND o.userId = ?
+        AND (o.ordType = 'Subscription' OR (o.ordType = 'Regular' AND o.sheduleType <> 'One Time'))
+      LIMIT 1
+      ${forUpdate ? "FOR UPDATE" : ""}
+    `,
+    [orderId, userId]
+  );
+  if (!subs.length) throw codedError("NOT_FOUND", "Subscription not found");
+  const subscription = subs[0];
+
+  const rawDates = subscription.allSheduleDates;
+  const datesText = typeof rawDates === "string" ? rawDates : JSON.stringify(rawDates || []);
+  const inSchedule = datesText.includes(`"${sheduleDate}"`);
+  if (!inSchedule || sheduleDate > subscription.lastSheduleDate) {
+    throw codedError("NOT_FOUND", "Delivery not found");
+  }
+  if (sheduleDate <= getColomboDateString(new Date(), 0)) {
+    throw codedError("NOT_CONFIRMABLE", "Delivery date has passed");
+  }
+
+  const [paused] = await queryable.query(
+    "SELECT 1 FROM orderpauseddates WHERE orderId = ? AND DATE(pauseDate) = ? LIMIT 1",
+    [orderId, sheduleDate]
+  );
+  if (paused.length) throw codedError("NOT_CONFIRMABLE", "Delivery is paused");
+
+  const [existing] = await queryable.query(
+    "SELECT id FROM processorders WHERE orderId = ? AND DATE(sheduleDate) = ? ORDER BY id ASC LIMIT 1",
+    [orderId, sheduleDate]
+  );
+
+  const [templates] = await queryable.query(
+    `
+      SELECT p.id, p.paymentMethod, p.deliveryCharge
+      FROM processorders p
+      WHERE p.id = (SELECT MIN(p2.id) FROM processorders p2 WHERE p2.orderId = ?)
+    `,
+    [orderId]
+  );
+  if (!templates.length) throw codedError("NOT_FOUND", "Order not found");
+
+  return {
+    subscription,
+    isSubscription: subscription.ordType === "Subscription",
+    existingProcessOrderId: existing[0]?.id || null,
+    template: templates[0],
+  };
+};
+
+const insertSubscriptionDeliveryProcessOrder = async (
+  conn,
+  params,
+  attempt = 0
+) => {
+  const { orderId, paymentMethod, packPrice, sheduleDate, confirmed, isSubscription = true, deliveryCharge = 0 } = params;
+
+  await conn.query("CALL `generate_invoice_number`(@new_inv_no)");
+  const [[invRow]] = await conn.query("SELECT @new_inv_no AS invNo");
+  const invNo = invRow?.invNo;
+  if (!invNo) throw new Error("Failed to generate invoice number.");
+
+  if (!isSubscription) {
+    try {
+      const [result] = await conn.query(
+        `
+          INSERT INTO processorders (
+            orderId, invNo, transactionId, paymentMethod,
+            isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
+            isConfirmed,
+            isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+          ) VALUES (?, ?, NULL, ?, 0, 0, 0, 0, ?, NULL, NULL, ?, 0, 0, NULL, NULL, 0, 0, 0, 0, ?)
+        `,
+        [
+          orderId,
+          invNo,
+          paymentMethod,
+          confirmed ? "Ordered" : "Cancelled",
+          sheduleDate,
+          toNum(deliveryCharge),
+        ]
+      );
+      return { processOrderId: result.insertId, invNo };
+    } catch (err) {
+      if (attempt < 3 && err.code === "ER_DUP_ENTRY" && String(err.message).includes("invNo")) {
+        return insertSubscriptionDeliveryProcessOrder(conn, params, attempt + 1);
+      }
+      throw err;
+    }
+  }
+
+  const qrCode = confirmed ? await generateAndUploadInvoiceQRCode(invNo) : null;
+  const price = toNum(packPrice);
+
+  try {
+    const [result] = await conn.query(
+      `
+        INSERT INTO processorders (
+          orderId, invNo, transactionId, paymentMethod,
+          isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
+          isConfirmed,
+          isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+        ) VALUES (?, ?, NULL, ?, ?, ?, 0, 0, ?, NULL, ?, ?, ?, 0, NULL, NULL, 0, ?, ?, 0, 0)
+      `,
+      [
+        orderId,
+        invNo,
+        paymentMethod,
+        confirmed ? 1 : 0,
+        confirmed ? price : 0,
+        confirmed ? "Ordered" : "Cancelled",
+        qrCode,
+        sheduleDate,
+        confirmed ? 1 : 0,
+        price,
+        price,
+      ]
+    );
+    return { processOrderId: result.insertId, invNo };
+  } catch (err) {
+    if (attempt < 3 && err.code === "ER_DUP_ENTRY" && String(err.message).includes("invNo")) {
+      return insertSubscriptionDeliveryProcessOrder(conn, params, attempt + 1);
+    }
+    throw err;
+  }
+};
+
+const isFirstProcessOrderOfOrder = async (conn, orderId, processOrderId) => {
+
+  const [rows] = await conn.query("SELECT MIN(id) AS firstId FROM processorders WHERE orderId = ?", [orderId]);
+  return Number(rows[0]?.firstId) === Number(processOrderId);
+};
+
 const getPendingConfirmationOrderDao = async (
   userId,
   buyerType,
@@ -1983,7 +2227,12 @@ const getPendingConfirmationOrderDao = async (
   const openSeconds = POPUP_OPEN_HOUR * 3600;
   const closeSeconds = POPUP_CLOSE_HOUR * 3600;
 
-  if (nowSeconds < openSeconds || nowSeconds >= closeSeconds) return null;
+  if (
+    !POPUP_IGNORE_TIME_WINDOW &&
+    (nowSeconds < openSeconds || nowSeconds >= closeSeconds)
+  ) {
+    return null;
+  }
 
   const today = getColomboDateString(now, 0);
 
@@ -1991,8 +2240,8 @@ const getPendingConfirmationOrderDao = async (
 
   const sheduleDatePackage = getColomboDateString(now, 3);
 
-  const openAt = colomboTimeToDate(today, POPUP_OPEN_HOUR);
-  const closeAt = colomboTimeToDate(today, POPUP_CLOSE_HOUR);
+  const openAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 0 : POPUP_OPEN_HOUR);
+  const closeAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 24 : POPUP_CLOSE_HOUR);
 
   const [rows] = await collectionofficer.promise().query(
     `
@@ -2028,6 +2277,41 @@ const getPendingConfirmationOrderDao = async (
       sheduleDatePackage,
     ]
   );
+
+  if (!rows.length) {
+    let deliveries = [];
+    try {
+      deliveries = await getSubscriptionDeliveriesOnDate(userId, sheduleDatePackage, sheduleDateAlacarte);
+    } catch (err) {
+      console.error("[pending-confirmation] subscription check failed:", err.message);
+    }
+
+    const subscriptionPopup = (extra) => ({
+      visibleSince: new Date(Math.min(openAt.getTime(), now.getTime())),
+      msUntilClose: Math.max(closeAt.getTime() - now.getTime(), 0),
+      ...extra,
+    });
+
+    for (const d of deliveries) {
+      if (d.processOrderId) {
+        const [po] = await collectionofficer.promise().query(
+          `SELECT id, invNo FROM processorders
+           WHERE id = ? AND status = ? AND COALESCE(isConfirmed, 0) = ?`,
+          [d.processOrderId, POPUP_ORDER_STATUS, POPUP_IS_CONFIRMED_VALUE]
+        );
+        if (!po.length) continue;
+        return subscriptionPopup({ processOrderId: po[0].id, invoiceNumber: po[0].invNo });
+      }
+
+      return subscriptionPopup({
+        processOrderId: null,
+        invoiceNumber: null,
+        subscriptionOrderId: d.orderId,
+        sheduleDate: d.sheduleDate,
+        ordType: d.ordType,
+      });
+    }
+  }
 
   if (!rows.length) {
     console.log(
@@ -2080,9 +2364,12 @@ const lockProcessOrder = async (conn, processOrderId, userId = null) => {
             COALESCE(po.creditPaid, 0)  AS creditPaid,
             COALESCE(po.moneyPaid, 0)   AS moneyPaid,
             po.isCoupon, po.couponType, po.couponValue, po.deliveryCharge,
+            po.invNo, po.qrCode, po.status,
+            DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate,
             o.id AS orderId,
             o.delivaryMethod,
-            o.userId
+            o.userId,
+            o.ordType
      FROM processorders po
      INNER JOIN orders o ON o.id = po.orderId
      WHERE po.id = ? ${userId ? "AND o.userId = ?" : ""}
@@ -2219,6 +2506,7 @@ const confirmWithoutGatewayDao = async ({ processOrderId, userId, summary }) => 
   return withTransaction(async (conn) => {
     const row = await lockProcessOrder(conn, processOrderId, userId);
     if (Number(row.isConfirmed) === 1) throw codedError("ALREADY_CONFIRMED", "Already confirmed");
+    if (row.ordType === "Subscription") throw codedError("NOT_CONFIRMABLE", "Subscription delivery");
 
     const creditApplied = round2(Math.min(toNum(summary.creditApplied), toNum(summary.total)));
 
@@ -2285,6 +2573,174 @@ const confirmAfterCardPaymentDao = async ({ processOrderId, creditApplied = 0, a
   });
 };
 
+const confirmSubscriptionDeliveryDao = async ({ processOrderId, userId }) => {
+  return withTransaction(async (conn) => {
+    const row = await lockProcessOrder(conn, processOrderId, userId);
+    if (row.ordType !== "Subscription") throw codedError("NOT_CONFIRMABLE", "Not a subscription order");
+    if (Number(row.isConfirmed) === 1) throw codedError("ALREADY_CONFIRMED", "Already confirmed");
+    if (String(row.status || "").toLowerCase() !== "ordered") {
+      throw codedError("NOT_CONFIRMABLE", "Order can no longer be confirmed");
+    }
+
+    const [subs] = await conn.query(
+      `SELECT id, packPrice, allSheduleDates
+       FROM ordersubcriptions
+       WHERE orderId = ?
+       LIMIT 1
+       FOR UPDATE`,
+      [row.orderId]
+    );
+    if (!subs.length) throw codedError("NOT_FOUND", "Subscription not found");
+    const subscription = subs[0];
+
+    const qrCodeUrl = row.qrCode || (await generateAndUploadInvoiceQRCode(row.invNo));
+
+    await conn.query(
+      `UPDATE processorders SET isConfirmed = 1, qrCode = ? WHERE id = ?`,
+      [qrCodeUrl, processOrderId]
+    );
+
+    const countThisDelivery = !(await isFirstProcessOrderOfOrder(conn, row.orderId, processOrderId));
+    await conn.query(
+      `UPDATE ordersubcriptions
+       SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - ?, 0),
+           usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+       WHERE id = ?`,
+      [countThisDelivery ? 1 : 0, subscription.id]
+    );
+
+    console.log("[Order Confirmation] Subscription delivery confirmed:", {
+      processOrderId,
+      orderId: row.orderId,
+    });
+
+    return { confirmed: true };
+  });
+};
+
+const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, userId, buyerType }) => {
+  const db = collectionofficer.promise();
+  const { existingProcessOrderId, template, isSubscription } = await loadSubscriptionDelivery(db, {
+    orderId,
+    sheduleDate,
+    userId,
+  });
+
+  if (existingProcessOrderId) {
+    const data = await getOrderConfirmationDao(existingProcessOrderId, userId, buyerType);
+    return data && { ...data, processOrderId: existingProcessOrderId };
+  }
+
+  const data = await getOrderConfirmationDao(template.id, userId, buyerType, {
+    asNewDelivery: !isSubscription,
+  });
+  if (!data) return null;
+
+  const scheduleLabel = formatScheduleLabel(sheduleDate);
+  return {
+    ...data,
+    processOrderId: null,
+    subscriptionDelivery: { orderId: Number(orderId), sheduleDate },
+    isConfirmed: false,
+    invoiceNumber: null,
+    statusLabel: POPUP_ORDER_STATUS,
+    schedule: { ...data.schedule, date: scheduleLabel },
+    details: {
+      ...data.details,
+      invoiceNumber: null,
+      statusLabel: POPUP_ORDER_STATUS,
+      scheduledDate: scheduleLabel,
+    },
+  };
+};
+
+const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confirmed }) => {
+  return withTransaction(async (conn) => {
+    const { subscription, existingProcessOrderId, template, isSubscription } = await loadSubscriptionDelivery(conn, {
+      orderId,
+      sheduleDate,
+      userId,
+      forUpdate: true,
+    });
+
+    if (existingProcessOrderId) {
+      throw codedError(confirmed ? "ALREADY_CONFIRMED" : "ALREADY_CANCELLED", "Delivery already handled");
+    }
+
+    const { processOrderId, invNo } = await insertSubscriptionDeliveryProcessOrder(conn, {
+      orderId,
+      paymentMethod: template.paymentMethod,
+      packPrice: subscription.packPrice,
+      sheduleDate,
+      confirmed,
+      isSubscription,
+      deliveryCharge: template.deliveryCharge,
+    });
+
+    await conn.query(
+      `INSERT INTO orderpackage (orderId, packageId, qty)
+       SELECT ?, op.packageId, op.qty FROM orderpackage op WHERE op.orderId = ?`,
+      [processOrderId, template.id]
+    );
+
+    if (!isSubscription) {
+      await conn.query(
+        `INSERT INTO orderadditionalitems (orderId, proOrderId, productId, packId, qty, unit, normalPrice, price, discount, isPacked)
+         SELECT oai.orderId, ?, oai.productId, oai.packId, oai.qty, oai.unit, oai.normalPrice, oai.price, oai.discount, 0
+         FROM orderadditionalitems oai
+         WHERE oai.proOrderId = ?`,
+        [processOrderId, template.id]
+      );
+
+      // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
+      await conn.query(
+        `UPDATE ordersubcriptions
+         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+         WHERE id = ?`,
+        [subscription.id]
+      );
+
+      console.log("[Order Confirmation] Regular recurring delivery created:", {
+        orderId,
+        sheduleDate,
+        processOrderId,
+        invNo,
+        confirmed,
+      });
+
+      const isCard = String(template.paymentMethod || "").toLowerCase() === "card";
+      // confirm: the caller runs the normal confirmation (payment) flow on processOrderId next
+      return confirmed
+        ? { ordType: "Regular", requiresConfirmation: true, processOrderId, invoiceNumber: invNo }
+        : { status: "Cancelled", processOrderId, invoiceNumber: invNo, creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
+    }
+
+    await conn.query(
+      confirmed
+        ? `UPDATE ordersubcriptions
+           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0),
+               usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+           WHERE id = ?`
+        : `UPDATE ordersubcriptions
+           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+           WHERE id = ?`,
+      [subscription.id]
+    );
+
+    console.log("[Order Confirmation] Subscription delivery saved:", {
+      orderId,
+      sheduleDate,
+      processOrderId,
+      invNo,
+      confirmed,
+    });
+
+    return confirmed
+      ? { confirmed: true, processOrderId, invoiceNumber: invNo }
+      : { status: "Cancelled", processOrderId, invoiceNumber: invNo, creditRefunded: 0, cancelType: "PREPAID" };
+  });
+};
+
 const handleConfirmationPaymentSuccess = async ({ reference, transactionId, amountPaid }) => {
   const match = /^CNF_(\d+)_(\d+(?:\.\d+)?)_\d+$/.exec(reference || "");
   if (!match) return null;
@@ -2334,7 +2790,8 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     const [rows] = await conn.query(
       `SELECT po.id, po.status, po.paymentMethod, po.creditPaid,
               COALESCE(po.moneyPaid, 0) AS moneyPaid,
-              COALESCE(po.isConfirmed, 0) AS isConfirmed
+              COALESCE(po.isConfirmed, 0) AS isConfirmed,
+              o.id AS orderId, o.ordType
        FROM processorders po
        INNER JOIN orders o ON o.id = po.orderId
        WHERE po.id = ? AND o.userId = ?
@@ -2357,6 +2814,22 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
     if (status !== "ordered") {
       throw Object.assign(new Error("Not cancellable"), { code: "NOT_CANCELLABLE" });
+    }
+
+    if (po.ordType === "Subscription") {
+      await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+      if (!(await isFirstProcessOrderOfOrder(conn, po.orderId, processOrderId))) {
+        await conn.query(
+          `UPDATE ordersubcriptions
+           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+           WHERE orderId = ?`,
+          [po.orderId]
+        );
+      }
+
+      await conn.commit();
+
+      return { status: "Cancelled", creditRefunded: 0, cancelType: "PREPAID" };
     }
 
     const isCard = (po.paymentMethod || "").toLowerCase() === "card";
@@ -2398,6 +2871,103 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   }
 };
 
+const getPausableDatesDao = (userId, subscriptionId) =>
+  new Promise((resolve, reject) => {
+    const sql = `
+      SELECT
+        os.id AS subscriptionId,
+        os.orderId AS orderId,
+        os.allSheduleDates AS allSheduleDates,
+        os.lastSheduleDate AS validUntil
+      FROM ordersubcriptions os
+      INNER JOIN orders o ON o.id = os.orderId
+      WHERE os.id = ?
+        AND o.userId = ?
+      LIMIT 1
+    `;
+
+    collectionofficer.query(sql, [subscriptionId, userId], (err, rows) => {
+      if (err) return reject(`Error fetching pausable dates: ${err}`);
+      if (!rows.length) return reject('Recurring order not found');
+
+      const { subscriptionId, orderId, allSheduleDates, validUntil } = rows[0];
+
+      // Normalise to YYYY-MM-DD (Sri Lanka time)
+      const toYMD = (d) => {
+        if (d instanceof Date) {
+          return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
+        }
+        return String(d).trim().slice(0, 10);
+      };
+
+      // Column may be a JSON array (already parsed or string) or comma-separated
+      let dates = [];
+      if (Array.isArray(allSheduleDates)) {
+        dates = allSheduleDates;
+      } else if (typeof allSheduleDates === 'string' && allSheduleDates.trim()) {
+        try {
+          const parsed = JSON.parse(allSheduleDates);
+          dates = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          dates = allSheduleDates.split(',');
+        }
+      }
+
+      // Cutoff = today + 3 days (orders inside 3 days are already processing/confirmed)
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() + 3);
+      const cutoff = toYMD(cutoffDate);
+
+      const upcoming = [...new Set(dates.map(toYMD))]
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= cutoff)
+        .sort();
+
+      resolve({
+        orderId,
+        validUntil: validUntil ? toYMD(validUntil) : null,
+        pausableDates: upcoming.slice(0, 4),
+        nextOrderDate: upcoming[4] || null, // first date after the 4 pausable ones
+      });
+    });
+  });
+
+const insertOrderPausedDates = (orderId, pauseDates) => {
+  return new Promise((resolve, reject) => {
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+      return reject("No pause dates provided");
+    }
+
+    const sql = `
+      INSERT INTO orderpauseddates (orderId, pauseDate)
+      VALUES ?
+    `;
+
+    // one [orderId, pauseDate] row per selected date
+    const values = pauseDates.map((date) => [orderId, date]);
+
+    // bulk insert: the single `?` takes the array of rows, so it goes in as [values]
+    collectionofficer.query(sql, [values], (err, result) => {
+      if (err) return reject(err);
+      resolve(result); // result.affectedRows = number of dates saved
+    });
+  });
+};
+
+const hasPausedDates = (orderId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT COUNT(*) AS total
+      FROM orderpauseddates
+      WHERE orderId = ?
+    `;
+
+    collectionofficer.query(sql, [orderId], (err, results) => {
+      if (err) return reject(err);
+      resolve(results[0].total > 0);
+    });
+  });
+};
+
 // Export the DAO
 module.exports = {
   getRetailOrderByIdDao,
@@ -2415,6 +2985,9 @@ module.exports = {
   getPendingConfirmationOrderDao,
   confirmWithoutGatewayDao,
   confirmAfterCardPaymentDao,
+  confirmSubscriptionDeliveryDao,
+  getSubscriptionDeliveryConfirmationDao,
+  saveSubscriptionDeliveryDao,
   handleConfirmationPaymentSuccess,
   getConfirmationStatusDao,
   cancelOrderConfirmationDao,
@@ -2424,4 +2997,7 @@ module.exports = {
   getCouponUsageDao,
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
+  getPausableDatesDao,
+ insertOrderPausedDates,
+ hasPausedDates,
 };
