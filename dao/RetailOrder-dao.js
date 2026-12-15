@@ -2468,6 +2468,43 @@ const getPausableDatesDao = (userId, subscriptionId) =>
     });
   });
 
+const insertOrderPausedDates = (orderId, pauseDates) => {
+  return new Promise((resolve, reject) => {
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+      return reject("No pause dates provided");
+    }
+
+    const sql = `
+      INSERT INTO orderpauseddates (orderId, pauseDate)
+      VALUES ?
+    `;
+
+    // one [orderId, pauseDate] row per selected date
+    const values = pauseDates.map((date) => [orderId, date]);
+
+    // bulk insert: the single `?` takes the array of rows, so it goes in as [values]
+    collectionofficer.query(sql, [values], (err, result) => {
+      if (err) return reject(err);
+      resolve(result); // result.affectedRows = number of dates saved
+    });
+  });
+};
+
+const hasPausedDates = (orderId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT COUNT(*) AS total
+      FROM orderpauseddates
+      WHERE orderId = ?
+    `;
+
+    collectionofficer.query(sql, [orderId], (err, results) => {
+      if (err) return reject(err);
+      resolve(results[0].total > 0);
+    });
+  });
+};
+
 // Export the DAO
 module.exports = {
   getRetailOrderByIdDao,
@@ -2495,4 +2532,6 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
+ insertOrderPausedDates,
+ hasPausedDates,
 };
