@@ -1650,7 +1650,7 @@ const DASH_RETAIL_SERVICE_FEE = 180;
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
 
-const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
+const getOrderConfirmationDao = async (processOrderId, userId, buyerType, options = {}) => {
   if (!processOrderId || !userId) {
     throw new Error("Invalid processOrderId or userId");
   }
@@ -1685,6 +1685,19 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType) => {
 
   if (!orderRows.length) return null;
   const order = orderRows[0];
+
+  if (options.asNewDelivery) {
+    Object.assign(order, {
+      isPaid: 0,
+      isConfirmed: 0,
+      creditPaid: 0,
+      moneyPaid: 0,
+      originalAmount: 0,
+      isCoupon: 0,
+      couponType: null,
+      couponValue: 0,
+    });
+  }
 
   const isPickup = (order.delivaryMethod || "").toLowerCase() === "pickup";
   const isFreeDelivery =
@@ -2009,31 +2022,42 @@ const formatScheduleLabel = (dateStr) =>
     year: "numeric",
   });
 
-const getSubscriptionDeliveriesOnDate = async (userId, sheduleDate) => {
+const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate = null) => {
   const [rows] = await collectionofficer.promise().query(
     `
       SELECT
         o.id AS orderId,
+        o.ordType,
         os.id AS subscriptionId,
+        x.d AS sheduleDate,
         (
           SELECT p.id FROM processorders p
-          WHERE p.orderId = o.id AND DATE(p.sheduleDate) = ?
+          WHERE p.orderId = o.id AND DATE(p.sheduleDate) = x.d
           ORDER BY p.id ASC
           LIMIT 1
         ) AS processOrderId
       FROM orders o
       JOIN ordersubcriptions os ON os.orderId = o.id
+      JOIN (
+        SELECT CAST(? AS CHAR(10)) AS d, 'pkg' AS k
+        UNION ALL
+        SELECT CAST(? AS CHAR(10)) AS d, 'ala' AS k
+      ) x ON (
+        (x.k = 'pkg' AND (o.ordType = 'Subscription' OR o.isPackage = 1))
+        OR (x.k = 'ala' AND o.ordType <> 'Subscription' AND o.isPackage = 0)
+      )
       WHERE o.userId = ?
-        AND o.ordType = 'Subscription'
-        AND DATE(os.lastSheduleDate) >= ?
-        AND os.allSheduleDates LIKE CONCAT('%"', ?, '"%')
+        AND (o.ordType = 'Subscription' OR (o.ordType = 'Regular' AND o.sheduleType <> 'One Time'))
+        AND x.d IS NOT NULL
+        AND DATE(os.lastSheduleDate) >= x.d
+        AND os.allSheduleDates LIKE CONCAT('%"', x.d, '"%')
         AND NOT EXISTS (
           SELECT 1 FROM orderpauseddates pod
-          WHERE pod.orderId = o.id AND DATE(pod.pauseDate) = ?
+          WHERE pod.orderId = o.id AND DATE(pod.pauseDate) = x.d
         )
       ORDER BY o.id ASC
     `,
-    [sheduleDate, userId, sheduleDate, sheduleDate, sheduleDate]
+    [packageDate, alaCarteDate, userId]
   );
   return rows;
 };
@@ -2046,10 +2070,12 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
   const [subs] = await queryable.query(
     `
       SELECT os.id, os.packPrice, os.allSheduleDates,
-             DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS lastSheduleDate
+             DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS lastSheduleDate,
+             o.ordType
       FROM ordersubcriptions os
       JOIN orders o ON o.id = os.orderId
-      WHERE os.orderId = ? AND o.userId = ? AND o.ordType = 'Subscription'
+      WHERE os.orderId = ? AND o.userId = ?
+        AND (o.ordType = 'Subscription' OR (o.ordType = 'Regular' AND o.sheduleType <> 'One Time'))
       LIMIT 1
       ${forUpdate ? "FOR UPDATE" : ""}
     `,
@@ -2081,7 +2107,7 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
 
   const [templates] = await queryable.query(
     `
-      SELECT p.id, p.paymentMethod
+      SELECT p.id, p.paymentMethod, p.deliveryCharge
       FROM processorders p
       WHERE p.id = (SELECT MIN(p2.id) FROM processorders p2 WHERE p2.orderId = ?)
     `,
@@ -2091,6 +2117,7 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
 
   return {
     subscription,
+    isSubscription: subscription.ordType === "Subscription",
     existingProcessOrderId: existing[0]?.id || null,
     template: templates[0],
   };
@@ -2098,13 +2125,44 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
 
 const insertSubscriptionDeliveryProcessOrder = async (
   conn,
-  { orderId, paymentMethod, packPrice, sheduleDate, confirmed },
+  params,
   attempt = 0
 ) => {
+  const { orderId, paymentMethod, packPrice, sheduleDate, confirmed, isSubscription = true, deliveryCharge = 0 } = params;
+
   await conn.query("CALL `generate_invoice_number`(@new_inv_no)");
   const [[invRow]] = await conn.query("SELECT @new_inv_no AS invNo");
   const invNo = invRow?.invNo;
   if (!invNo) throw new Error("Failed to generate invoice number.");
+
+  if (!isSubscription) {
+    try {
+      const [result] = await conn.query(
+        `
+          INSERT INTO processorders (
+            orderId, invNo, transactionId, paymentMethod,
+            isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
+            isConfirmed,
+            isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
+          ) VALUES (?, ?, NULL, ?, 0, 0, 0, 0, ?, NULL, NULL, ?, 0, 0, NULL, NULL, 0, 0, 0, 0, ?)
+        `,
+        [
+          orderId,
+          invNo,
+          paymentMethod,
+          confirmed ? "Ordered" : "Cancelled",
+          sheduleDate,
+          toNum(deliveryCharge),
+        ]
+      );
+      return { processOrderId: result.insertId, invNo };
+    } catch (err) {
+      if (attempt < 3 && err.code === "ER_DUP_ENTRY" && String(err.message).includes("invNo")) {
+        return insertSubscriptionDeliveryProcessOrder(conn, params, attempt + 1);
+      }
+      throw err;
+    }
+  }
 
   const qrCode = confirmed ? await generateAndUploadInvoiceQRCode(invNo) : null;
   const price = toNum(packPrice);
@@ -2136,11 +2194,7 @@ const insertSubscriptionDeliveryProcessOrder = async (
     return { processOrderId: result.insertId, invNo };
   } catch (err) {
     if (attempt < 3 && err.code === "ER_DUP_ENTRY" && String(err.message).includes("invNo")) {
-      return insertSubscriptionDeliveryProcessOrder(
-        conn,
-        { orderId, paymentMethod, packPrice, sheduleDate, confirmed },
-        attempt + 1
-      );
+      return insertSubscriptionDeliveryProcessOrder(conn, params, attempt + 1);
     }
     throw err;
   }
@@ -2217,7 +2271,7 @@ const getPendingConfirmationOrderDao = async (
   if (!rows.length) {
     let deliveries = [];
     try {
-      deliveries = await getSubscriptionDeliveriesOnDate(userId, sheduleDatePackage);
+      deliveries = await getSubscriptionDeliveriesOnDate(userId, sheduleDatePackage, sheduleDateAlacarte);
     } catch (err) {
       console.error("[pending-confirmation] subscription check failed:", err.message);
     }
@@ -2243,7 +2297,8 @@ const getPendingConfirmationOrderDao = async (
         processOrderId: null,
         invoiceNumber: null,
         subscriptionOrderId: d.orderId,
-        sheduleDate: sheduleDatePackage,
+        sheduleDate: d.sheduleDate,
+        ordType: d.ordType,
       });
     }
   }
@@ -2555,7 +2610,7 @@ const confirmSubscriptionDeliveryDao = async ({ processOrderId, userId }) => {
 
 const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, userId, buyerType }) => {
   const db = collectionofficer.promise();
-  const { existingProcessOrderId, template } = await loadSubscriptionDelivery(db, {
+  const { existingProcessOrderId, template, isSubscription } = await loadSubscriptionDelivery(db, {
     orderId,
     sheduleDate,
     userId,
@@ -2566,7 +2621,9 @@ const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, us
     return data && { ...data, processOrderId: existingProcessOrderId };
   }
 
-  const data = await getOrderConfirmationDao(template.id, userId, buyerType);
+  const data = await getOrderConfirmationDao(template.id, userId, buyerType, {
+    asNewDelivery: !isSubscription,
+  });
   if (!data) return null;
 
   const scheduleLabel = formatScheduleLabel(sheduleDate);
@@ -2589,7 +2646,7 @@ const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, us
 
 const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confirmed }) => {
   return withTransaction(async (conn) => {
-    const { subscription, existingProcessOrderId, template } = await loadSubscriptionDelivery(conn, {
+    const { subscription, existingProcessOrderId, template, isSubscription } = await loadSubscriptionDelivery(conn, {
       orderId,
       sheduleDate,
       userId,
@@ -2606,6 +2663,8 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       packPrice: subscription.packPrice,
       sheduleDate,
       confirmed,
+      isSubscription,
+      deliveryCharge: template.deliveryCharge,
     });
 
     await conn.query(
@@ -2613,6 +2672,38 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
        SELECT ?, op.packageId, op.qty FROM orderpackage op WHERE op.orderId = ?`,
       [processOrderId, template.id]
     );
+
+    if (!isSubscription) {
+      await conn.query(
+        `INSERT INTO orderadditionalitems (orderId, proOrderId, productId, packId, qty, unit, normalPrice, price, discount, isPacked)
+         SELECT oai.orderId, ?, oai.productId, oai.packId, oai.qty, oai.unit, oai.normalPrice, oai.price, oai.discount, 0
+         FROM orderadditionalitems oai
+         WHERE oai.proOrderId = ?`,
+        [processOrderId, template.id]
+      );
+
+      // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
+      await conn.query(
+        `UPDATE ordersubcriptions
+         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+         WHERE id = ?`,
+        [subscription.id]
+      );
+
+      console.log("[Order Confirmation] Regular recurring delivery created:", {
+        orderId,
+        sheduleDate,
+        processOrderId,
+        invNo,
+        confirmed,
+      });
+
+      const isCard = String(template.paymentMethod || "").toLowerCase() === "card";
+      // confirm: the caller runs the normal confirmation (payment) flow on processOrderId next
+      return confirmed
+        ? { ordType: "Regular", requiresConfirmation: true, processOrderId, invoiceNumber: invNo }
+        : { status: "Cancelled", processOrderId, invoiceNumber: invNo, creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
+    }
 
     await conn.query(
       confirmed
