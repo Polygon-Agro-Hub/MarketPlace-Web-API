@@ -59,5 +59,6 @@ router.post(
 );
 
 router.post("/order-confirmation/:processedOrderId/cancel", authMiddleware, RetailOrderEp.cancelOrderConfirmation);
+router.get("/pausable-dates/:subscriptionId", authMiddleware, RetailOrderEp.getPausableDates);
 
 module.exports = router;

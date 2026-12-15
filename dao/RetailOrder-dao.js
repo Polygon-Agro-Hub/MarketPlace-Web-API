@@ -347,6 +347,8 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
     const headerQuery = `
       SELECT
         o.id AS sourceOrderId,
+        os.orderId,
+        os.id AS subscriptionId,
         o.ordType AS ordType,
         o.sheduleType AS scheduleType,
         o.selectedDays AS selectedDays,
@@ -387,6 +389,8 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         sourceOrderId: header.sourceOrderId,
         header: {
           displayName: header.packageNames || null,
+          subscriptionId: header.subscriptionId || null,
+          orderId: header.orderId || null,
           ordType: header.ordType || null,
           scheduleType,
           selectedDays: header.selectedDays || [],
@@ -2404,6 +2408,66 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   }
 };
 
+const getPausableDatesDao = (userId, subscriptionId) =>
+  new Promise((resolve, reject) => {
+    const sql = `
+      SELECT
+        os.id AS subscriptionId,
+        os.orderId AS orderId,
+        os.allSheduleDates AS allSheduleDates,
+        os.lastSheduleDate AS validUntil
+      FROM ordersubcriptions os
+      INNER JOIN orders o ON o.id = os.orderId
+      WHERE os.id = ?
+        AND o.userId = ?
+      LIMIT 1
+    `;
+
+    collectionofficer.query(sql, [subscriptionId, userId], (err, rows) => {
+      if (err) return reject(`Error fetching pausable dates: ${err}`);
+      if (!rows.length) return reject('Recurring order not found');
+
+      const { subscriptionId, orderId, allSheduleDates, validUntil } = rows[0];
+
+      // Normalise to YYYY-MM-DD (Sri Lanka time)
+      const toYMD = (d) => {
+        if (d instanceof Date) {
+          return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
+        }
+        return String(d).trim().slice(0, 10);
+      };
+
+      // Column may be a JSON array (already parsed or string) or comma-separated
+      let dates = [];
+      if (Array.isArray(allSheduleDates)) {
+        dates = allSheduleDates;
+      } else if (typeof allSheduleDates === 'string' && allSheduleDates.trim()) {
+        try {
+          const parsed = JSON.parse(allSheduleDates);
+          dates = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          dates = allSheduleDates.split(',');
+        }
+      }
+
+      // Cutoff = today + 3 days (orders inside 3 days are already processing/confirmed)
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() + 3);
+      const cutoff = toYMD(cutoffDate);
+
+      const upcoming = [...new Set(dates.map(toYMD))]
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= cutoff)
+        .sort();
+
+      resolve({
+        orderId,
+        validUntil: validUntil ? toYMD(validUntil) : null,
+        pausableDates: upcoming.slice(0, 4),
+        nextOrderDate: upcoming[4] || null, // first date after the 4 pausable ones
+      });
+    });
+  });
+
 // Export the DAO
 module.exports = {
   getRetailOrderByIdDao,
@@ -2430,4 +2494,5 @@ module.exports = {
   getCouponUsageDao,
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
+  getPausableDatesDao,
 };

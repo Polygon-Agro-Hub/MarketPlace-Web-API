@@ -902,3 +902,38 @@ exports.cancelOrderConfirmation = async (req, res) => {
     return res.status(500).json({ status: false, message: "Failed to cancel order" });
   }
 };
+
+exports.getPausableDates = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { subscriptionId } = req.params;
+
+    if (!subscriptionId || isNaN(Number(subscriptionId))) {
+      return res.status(400).json({
+        status: false,
+        message: 'A valid subscriptionId is required',
+      });
+    }
+
+     console.log('pausable-dates', { userId, subscriptionId }); // temporary
+
+    const result = await RetailOrderDao.getPausableDatesDao(userId, subscriptionId);
+
+    return res.status(200).json({
+      status: true,
+      message: 'Pausable dates fetched successfully',
+      data: result, // { subscriptionId, orderId, validUntil, pausableDates, nextOrderDate }
+    });
+  } catch (error) {
+    console.error('Error fetching pausable dates:', error);
+
+    if (error === 'Recurring order not found') {
+      return res.status(404).json({ status: false, message: error });
+    }
+
+    return res.status(500).json({
+      status: false,
+      message: 'Failed to fetch pausable dates',
+    });
+  }
+};
