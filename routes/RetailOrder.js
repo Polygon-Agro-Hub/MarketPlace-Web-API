@@ -42,6 +42,10 @@ router.post(
 
 router.get("/available-coupons", authMiddleware, RetailOrderEp.getAvailableCoupons);
 
+router.get("/order-confirmation/subscription/:orderId/:sheduleDate", authMiddleware, RetailOrderEp.getSubscriptionDeliveryConfirmation);
+router.post("/order-confirmation/subscription/:orderId/:sheduleDate/confirm", authMiddleware, RetailOrderEp.confirmSubscriptionDelivery);
+router.post("/order-confirmation/subscription/:orderId/:sheduleDate/cancel", authMiddleware, RetailOrderEp.cancelSubscriptionDelivery);
+
 router.get("/order-confirmation/:processedOrderId", authMiddleware, RetailOrderEp.getOrderConfirmation);
 router.get("/pending-confirmation", authMiddleware, RetailOrderEp.getPendingConfirmationOrder);
 router.post(

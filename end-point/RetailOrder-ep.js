@@ -667,6 +667,57 @@ exports.getPendingConfirmationOrder = async (req, res) => {
   }
 };
 
+const sendSubscriptionDeliveryError = (res, err, fallbackMessage) => {
+  const known = {
+    NOT_FOUND: [404, "Order not found"],
+    ALREADY_CONFIRMED: [409, "Order already confirmed"],
+    ALREADY_CANCELLED: [409, "Order is already cancelled"],
+    NOT_CONFIRMABLE: [409, "This order can no longer be confirmed"],
+  }[err?.code];
+  if (known) return res.status(known[0]).json({ status: false, code: err.code, message: known[1] });
+  console.error("[Subscription Delivery]", fallbackMessage, err);
+  return res.status(500).json({ status: false, message: fallbackMessage });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+  try {
+    const { userId, buyerType } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+      orderId,
+      sheduleDate,
+      userId,
+      buyerType,
+    });
+    if (!data) return res.status(404).json({ status: false, message: "Order not found" });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to load order confirmation");
+  }
+};
+
+exports.confirmSubscriptionDelivery = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.saveSubscriptionDeliveryDao({ orderId, sheduleDate, userId, confirmed: true });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to confirm order");
+  }
+};
+
+exports.cancelSubscriptionDelivery = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.saveSubscriptionDeliveryDao({ orderId, sheduleDate, userId, confirmed: false });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to cancel order");
+  }
+};
+
 exports.confirmOrderConfirmation = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -681,6 +732,11 @@ exports.confirmOrderConfirmation = async (req, res) => {
 
     if (data.isConfirmed) {
       return res.status(409).json({ status: false, message: "Order already confirmed" });
+    }
+
+    if (data.summary.paymentType === "PREPAID") {
+      await RetailOrderDao.confirmSubscriptionDeliveryDao({ processOrderId, userId });
+      return res.json({ status: true, data: { confirmed: true } });
     }
 
     const { total, creditApplied = 0, paymentType } = data.summary;
@@ -866,6 +922,9 @@ exports.confirmOrderConfirmation = async (req, res) => {
     }
     if (err.code === "INSUFFICIENT_CREDIT") {
       return res.status(409).json({ status: false, message: "Credit balance changed. Please review your order again." });
+    }
+    if (err.code === "NOT_CONFIRMABLE") {
+      return res.status(409).json({ status: false, message: "This order can no longer be confirmed" });
     }
     if (err.code === "AMOUNT_MISMATCH") {
       return res.status(409).json({
