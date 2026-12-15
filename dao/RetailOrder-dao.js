@@ -188,12 +188,11 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
            ORDER BY os.id DESC
            LIMIT 1
          ) AS recurringStatus,
-         (
+                  (
            SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-           FROM ordersubcriptions os
-           INNER JOIN orderpackage op ON op.orderId = os.orderId
+           FROM orderpackage op
            INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-           WHERE os.orderId = o.id
+           WHERE op.orderId = po.id
          ) AS recurringPackageNames,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
@@ -309,6 +308,7 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
                 recurringTitle,
+                recurringPackageNames: order.recurringPackageNames || null,
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
