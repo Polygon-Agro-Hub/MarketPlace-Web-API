@@ -80,16 +80,25 @@ exports.getRecurringOrderDetails = async (req, res) => {
       userId,
       Number(processOrderId),
     );
+
     const previousOrders =
       await RetailOrderDao.getRecurringScheduledPreviousOrdersDao(
         userId,
         result.sourceOrderId,
       );
 
+    // true if pause dates are already saved for this order
+    const pausedFlag = await RetailOrderDao.hasPausedDates(
+      result.header.orderId,
+    );
+
     return res.status(200).json({
       status: true,
       message: 'Recurring order details fetched successfully.',
-      recurringOrder: result.header,
+      recurringOrder: {
+        ...result.header,
+        hasPausedDates: pausedFlag,
+      },
       orders: previousOrders,
     });
   } catch (err) {
@@ -963,5 +972,86 @@ exports.cancelOrderConfirmation = async (req, res) => {
     }
     console.error("cancelOrderConfirmation:", err);
     return res.status(500).json({ status: false, message: "Failed to cancel order" });
+  }
+};
+
+exports.getPausableDates = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { subscriptionId } = req.params;
+
+    if (!subscriptionId || isNaN(Number(subscriptionId))) {
+      return res.status(400).json({
+        status: false,
+        message: 'A valid subscriptionId is required',
+      });
+    }
+
+     console.log('pausable-dates', { userId, subscriptionId }); // temporary
+
+    const result = await RetailOrderDao.getPausableDatesDao(userId, subscriptionId);
+
+    return res.status(200).json({
+      status: true,
+      message: 'Pausable dates fetched successfully',
+      data: result, // { subscriptionId, orderId, validUntil, pausableDates, nextOrderDate }
+    });
+  } catch (error) {
+    console.error('Error fetching pausable dates:', error);
+
+    if (error === 'Recurring order not found') {
+      return res.status(404).json({ status: false, message: error });
+    }
+
+    return res.status(500).json({
+      status: false,
+      message: 'Failed to fetch pausable dates',
+    });
+  }
+};
+
+exports.pauseOrderDates = async (req, res) => {
+  try {
+    const { orderId, pauseDates } = req.body;
+
+    if (!orderId) {
+      return res.status(400).json({ status: false, message: "orderId is required" });
+    }
+
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+      return res
+        .status(400)
+        .json({ status: false, message: "pauseDates must be a non-empty array" });
+    }
+
+    // each date must be YYYY-MM-DD
+    const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    const invalidDate = pauseDates.find(
+      (date) => typeof date !== "string" || !dateRegex.test(date)
+    );
+
+    if (invalidDate) {
+      return res.status(400).json({
+        status: false,
+        message: `Invalid date format: ${invalidDate}. Use YYYY-MM-DD`,
+      });
+    }
+
+    // remove duplicates before inserting
+    const uniqueDates = [...new Set(pauseDates)];
+
+    const result = await RetailOrderDao.insertOrderPausedDates(orderId, uniqueDates);
+
+    return res.status(201).json({
+      status: true,
+      message: "Pause dates saved successfully",
+      savedCount: result.affectedRows,
+    });
+  } catch (error) {
+    console.error("Error saving order paused dates:", error);
+    return res.status(500).json({
+      status: false,
+      message: "Failed to save pause dates",
+    });
   }
 };

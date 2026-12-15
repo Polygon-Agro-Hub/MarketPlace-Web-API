@@ -174,7 +174,9 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         po.sheduleDate AS scheduleDate,
         po.createdAt AS createdAt,
         o.sheduleTime AS scheduleTime,
+          o.selectedDays AS selectedDays,
         o.delivaryMethod AS delivaryMethod,
+        o.ordType AS ordType,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
         po.invNo AS invoiceNo,
@@ -189,12 +191,11 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
            ORDER BY os.id DESC
            LIMIT 1
          ) AS recurringStatus,
-         (
+                  (
            SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-           FROM ordersubcriptions os
-           INNER JOIN orderpackage op ON op.orderId = os.orderId
+           FROM orderpackage op
            INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-           WHERE os.orderId = o.id
+           WHERE op.orderId = po.id
          ) AS recurringPackageNames,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
@@ -309,7 +310,10 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 scheduleTime: order.scheduleTime || 'N/A',
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
+                ordType: order.ordType || null,
                 recurringTitle,
+                recurringPackageNames: order.recurringPackageNames || null,
+                selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
                 processStatus: order.processStatus || 'Pending',
@@ -345,6 +349,9 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
     const headerQuery = `
       SELECT
         o.id AS sourceOrderId,
+        os.orderId,
+        os.id AS subscriptionId,
+        o.ordType AS ordType,
         o.sheduleType AS scheduleType,
         o.selectedDays AS selectedDays,
         o.sheduleTime AS scheduleTime,
@@ -353,12 +360,12 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         os.grpStatus AS groupStatus,
         os.lastSheduleDate AS ordersUntil,
         (
-          SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-          FROM ordersubcriptions packageSubscription
-          INNER JOIN orderpackage op ON op.orderId = packageSubscription.orderId
-          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE packageSubscription.orderId = o.id
-        ) AS packageNames
+  SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+  FROM processorders ppo
+  INNER JOIN orderpackage op ON op.orderId = ppo.id
+  INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+  WHERE ppo.orderId = o.id
+) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
       LEFT JOIN ordersubcriptions os ON os.orderId = o.id
@@ -368,8 +375,8 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         AND TRIM(COALESCE(o.sheduleType, '')) <> ''
         AND EXISTS (
           SELECT 1
-          FROM ordersubcriptions recurringSubscription
-          WHERE recurringSubscription.orderId = o.id
+          FROM ordersubcriptions
+          WHERE ordersubcriptions.orderId = o.id
         )
       LIMIT 1
     `;
@@ -384,6 +391,9 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
         sourceOrderId: header.sourceOrderId,
         header: {
           displayName: header.packageNames || null,
+          subscriptionId: header.subscriptionId || null,
+          orderId: header.orderId || null,
+          ordType: header.ordType || null,
           scheduleType,
           selectedDays: header.selectedDays || [],
           scheduleTime: header.scheduleTime || 'N/A',
@@ -2861,6 +2871,103 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   }
 };
 
+const getPausableDatesDao = (userId, subscriptionId) =>
+  new Promise((resolve, reject) => {
+    const sql = `
+      SELECT
+        os.id AS subscriptionId,
+        os.orderId AS orderId,
+        os.allSheduleDates AS allSheduleDates,
+        os.lastSheduleDate AS validUntil
+      FROM ordersubcriptions os
+      INNER JOIN orders o ON o.id = os.orderId
+      WHERE os.id = ?
+        AND o.userId = ?
+      LIMIT 1
+    `;
+
+    collectionofficer.query(sql, [subscriptionId, userId], (err, rows) => {
+      if (err) return reject(`Error fetching pausable dates: ${err}`);
+      if (!rows.length) return reject('Recurring order not found');
+
+      const { subscriptionId, orderId, allSheduleDates, validUntil } = rows[0];
+
+      // Normalise to YYYY-MM-DD (Sri Lanka time)
+      const toYMD = (d) => {
+        if (d instanceof Date) {
+          return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
+        }
+        return String(d).trim().slice(0, 10);
+      };
+
+      // Column may be a JSON array (already parsed or string) or comma-separated
+      let dates = [];
+      if (Array.isArray(allSheduleDates)) {
+        dates = allSheduleDates;
+      } else if (typeof allSheduleDates === 'string' && allSheduleDates.trim()) {
+        try {
+          const parsed = JSON.parse(allSheduleDates);
+          dates = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          dates = allSheduleDates.split(',');
+        }
+      }
+
+      // Cutoff = today + 3 days (orders inside 3 days are already processing/confirmed)
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() + 3);
+      const cutoff = toYMD(cutoffDate);
+
+      const upcoming = [...new Set(dates.map(toYMD))]
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= cutoff)
+        .sort();
+
+      resolve({
+        orderId,
+        validUntil: validUntil ? toYMD(validUntil) : null,
+        pausableDates: upcoming.slice(0, 4),
+        nextOrderDate: upcoming[4] || null, // first date after the 4 pausable ones
+      });
+    });
+  });
+
+const insertOrderPausedDates = (orderId, pauseDates) => {
+  return new Promise((resolve, reject) => {
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+      return reject("No pause dates provided");
+    }
+
+    const sql = `
+      INSERT INTO orderpauseddates (orderId, pauseDate)
+      VALUES ?
+    `;
+
+    // one [orderId, pauseDate] row per selected date
+    const values = pauseDates.map((date) => [orderId, date]);
+
+    // bulk insert: the single `?` takes the array of rows, so it goes in as [values]
+    collectionofficer.query(sql, [values], (err, result) => {
+      if (err) return reject(err);
+      resolve(result); // result.affectedRows = number of dates saved
+    });
+  });
+};
+
+const hasPausedDates = (orderId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT COUNT(*) AS total
+      FROM orderpauseddates
+      WHERE orderId = ?
+    `;
+
+    collectionofficer.query(sql, [orderId], (err, results) => {
+      if (err) return reject(err);
+      resolve(results[0].total > 0);
+    });
+  });
+};
+
 // Export the DAO
 module.exports = {
   getRetailOrderByIdDao,
@@ -2890,4 +2997,7 @@ module.exports = {
   getCouponUsageDao,
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
+  getPausableDatesDao,
+ insertOrderPausedDates,
+ hasPausedDates,
 };
