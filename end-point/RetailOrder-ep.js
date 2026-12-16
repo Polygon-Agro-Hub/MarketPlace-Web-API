@@ -92,12 +92,15 @@ exports.getRecurringOrderDetails = async (req, res) => {
       result.header.orderId,
     );
 
+    const nextOrderDate = await RetailOrderDao.getNextOrderDateDao(result.header.orderId);
+
     return res.status(200).json({
       status: true,
       message: 'Recurring order details fetched successfully.',
       recurringOrder: {
         ...result.header,
         hasPausedDates: pausedFlag,
+        nextOrderDate,
       },
       orders: previousOrders,
     });
@@ -488,8 +491,11 @@ exports.checkCouponAvalability = async (req, res) => {
       }
       if (usage.userUsed > 0) return fail(400, "You have already redeemed this voucher.");
     } else if (couponData.category === 'Giveaway') {
-      if (usage.userUsed > 0 || (Number(couponData.usedCount) || 0) > 0) {
+      if (usage.userUsed > 0) {
         return fail(400, "You have already used this voucher.");
+      }
+      if ((Number(couponData.usedCount) || 0) > 0) {
+        return fail(400, "The coupon has already reached its maximum number of uses.");
       }
     }
 
@@ -987,7 +993,7 @@ exports.getPausableDates = async (req, res) => {
       });
     }
 
-     console.log('pausable-dates', { userId, subscriptionId }); // temporary
+    console.log('pausable-dates', { userId, subscriptionId }); // temporary
 
     const result = await RetailOrderDao.getPausableDatesDao(userId, subscriptionId);
 
@@ -1012,47 +1018,42 @@ exports.getPausableDates = async (req, res) => {
 
 exports.pauseOrderDates = async (req, res) => {
   try {
+    const { userId } = req.user;
     const { orderId, pauseDates } = req.body;
 
-    if (!orderId) {
-      return res.status(400).json({ status: false, message: "orderId is required" });
+    if (!orderId || Number.isNaN(Number(orderId))) {
+      return res.status(400).json({ status: false, message: "A valid orderId is required" });
     }
 
     if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
-      return res
-        .status(400)
-        .json({ status: false, message: "pauseDates must be a non-empty array" });
+      return res.status(400).json({ status: false, message: "pauseDates must be a non-empty array" });
     }
 
-    // each date must be YYYY-MM-DD
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-    const invalidDate = pauseDates.find(
-      (date) => typeof date !== "string" || !dateRegex.test(date)
-    );
-
-    if (invalidDate) {
-      return res.status(400).json({
-        status: false,
-        message: `Invalid date format: ${invalidDate}. Use YYYY-MM-DD`,
-      });
+    if (pauseDates.some((d) => typeof d !== "string" || !dateRegex.test(d))) {
+      return res.status(400).json({ status: false, message: "Invalid date format. Use YYYY-MM-DD" });
     }
 
-    // remove duplicates before inserting
-    const uniqueDates = [...new Set(pauseDates)];
-
-    const result = await RetailOrderDao.insertOrderPausedDates(orderId, uniqueDates);
+    const result = await RetailOrderDao.pauseSubscriptionDao({
+      orderId: Number(orderId),
+      userId,
+      pauseDates,
+    });
 
     return res.status(201).json({
       status: true,
-      message: "Pause dates saved successfully",
-      savedCount: result.affectedRows,
+      message: "Subscription paused successfully",
+      savedCount: result.savedCount,
+      grpStatus: "Paused",
     });
   } catch (error) {
-    console.error("Error saving order paused dates:", error);
-    return res.status(500).json({
-      status: false,
-      message: "Failed to save pause dates",
-    });
+    const httpStatus = { NOT_FOUND: 404, NOT_PAUSABLE: 409, INVALID_DATES: 400 }[error.code];
+    if (httpStatus) {
+      return res.status(httpStatus).json({ status: false, message: error.message });
+    }
+
+    console.error("Error pausing subscription:", error);
+    return res.status(500).json({ status: false, message: "Failed to save pause dates" });
   }
 };
 
