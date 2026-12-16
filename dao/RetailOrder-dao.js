@@ -316,6 +316,8 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 createdAt: order.createdAt || 'N/A',
+                grpStatus: order.recurringStatus || null,
+                recurringStatus: order.recurringStatus || null,
                 processStatus: order.processStatus || 'Pending',
                 isFinalized: order.isFinalized === 1,
                 deliveredTime: order.deliveredTime || null,
@@ -398,6 +400,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
           selectedDays: header.selectedDays || [],
           scheduleTime: header.scheduleTime || 'N/A',
           deliveryType: header.deliveryType || 'Delivery',
+          grpStatus: header.groupStatus || 'Active',
           status: header.groupStatus || 'Active',
           validityPeriod: header.validityPeriod || null,
           ordersUntil: header.ordersUntil || null,
@@ -3024,7 +3027,7 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
- insertOrderPausedDates,
- hasPausedDates,
- cancelSubscriptionByOrderId
+  insertOrderPausedDates,
+  hasPausedDates,
+  cancelSubscriptionByOrderId
 };
