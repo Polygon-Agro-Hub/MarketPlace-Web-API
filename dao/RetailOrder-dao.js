@@ -2118,7 +2118,9 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
 
   const [templates] = await queryable.query(
     `
-      SELECT p.id, p.paymentMethod, p.deliveryCharge
+      SELECT p.id, p.paymentMethod, p.deliveryCharge,
+             COALESCE(p.creditPaid, 0) AS creditPaid,
+             COALESCE(p.moneyPaid, 0)  AS moneyPaid
       FROM processorders p
       WHERE p.id = (SELECT MIN(p2.id) FROM processorders p2 WHERE p2.orderId = ?)
     `,
@@ -2177,6 +2179,9 @@ const insertSubscriptionDeliveryProcessOrder = async (
 
   const qrCode = confirmed ? await generateAndUploadInvoiceQRCode(invNo) : null;
   const price = toNum(packPrice);
+  const paidByCredit = toNum(params.templateCreditPaid) > 0 && toNum(params.templateMoneyPaid) <= 0;
+  const creditPaid = confirmed && paidByCredit ? price : 0;
+  const moneyPaid = confirmed && !paidByCredit ? price : 0;
 
   try {
     const [result] = await conn.query(
@@ -2186,7 +2191,7 @@ const insertSubscriptionDeliveryProcessOrder = async (
           isPaid, amount, creditPaid, moneyPaid, status, reportStatus, qrCode, sheduleDate,
           isConfirmed,
           isCoupon, couponId, couponType, couponValue, total, fullTotal, discount, deliveryCharge
-        ) VALUES (?, ?, NULL, ?, ?, ?, 0, 0, ?, NULL, ?, ?, ?, 0, NULL, NULL, 0, ?, ?, 0, 0)
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, NULL, NULL, 0, ?, ?, 0, 0)
       `,
       [
         orderId,
@@ -2194,6 +2199,8 @@ const insertSubscriptionDeliveryProcessOrder = async (
         paymentMethod,
         confirmed ? 1 : 0,
         confirmed ? price : 0,
+        creditPaid,
+        moneyPaid,
         confirmed ? "Ordered" : "Cancelled",
         qrCode,
         sheduleDate,
@@ -2707,6 +2714,8 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       confirmed,
       isSubscription,
       deliveryCharge: template.deliveryCharge,
+      templateCreditPaid: template.creditPaid,
+      templateMoneyPaid: template.moneyPaid,
     });
 
     await conn.query(
