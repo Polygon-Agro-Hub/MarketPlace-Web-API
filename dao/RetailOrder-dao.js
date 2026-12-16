@@ -2832,6 +2832,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       `SELECT po.id, po.status, po.paymentMethod, po.creditPaid,
               COALESCE(po.moneyPaid, 0) AS moneyPaid,
               COALESCE(po.isConfirmed, 0) AS isConfirmed,
+              COALESCE(po.isPaid, 0) AS isPaid,
               o.id AS orderId, o.ordType, o.sheduleType
        FROM processorders po
        INNER JOIN orders o ON o.id = po.orderId
@@ -2874,6 +2875,14 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     const isCard = (po.paymentMethod || "").toLowerCase() === "card";
+    const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
+
+    if (isRecurringOrder && Number(po.isPaid) === 1) {
+      await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+      await conn.commit();
+      return { status: "Cancelled", creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
+    }
+
     const creditRefund = round2(toNum(po.creditPaid));
 
     const isFullyCreditOrder = creditRefund > 0 && toNum(po.moneyPaid) <= 0;
@@ -2887,9 +2896,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       );
     }
 
-    // Regular recurring order (may be placed without paying): cancel clears every payment field
-    const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
-
+    // Regular recurring order not paid yet (isPaid = 0): cancel clears every payment field
     await conn.query(
       isRecurringOrder
         ? `UPDATE processorders SET status = 'Cancelled', isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0 WHERE id = ?`
