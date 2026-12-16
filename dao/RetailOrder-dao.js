@@ -2049,12 +2049,8 @@ const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate
         o.sheduleType,
         os.id AS subscriptionId,
         x.d AS sheduleDate,
-        (
-          SELECT p.id FROM processorders p
-          WHERE p.orderId = o.id AND DATE(p.sheduleDate) = x.d
-          ORDER BY p.id ASC
-          LIMIT 1
-        ) AS processOrderId
+        p.id AS processOrderId,
+        p.invNo AS invoiceNumber
       FROM orders o
       JOIN ordersubcriptions os ON os.orderId = o.id
       JOIN (
@@ -2065,6 +2061,8 @@ const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate
         (x.k = 'pkg' AND (o.ordType = 'Subscription' OR o.isPackage = 1))
         OR (x.k = 'ala' AND o.ordType <> 'Subscription' AND o.isPackage = 0)
       )
+      LEFT JOIN processorders p
+        ON p.orderId = o.id AND DATE(p.sheduleDate) = x.d
       WHERE o.userId = ?
         AND (o.ordType = 'Subscription' OR (o.ordType = 'Regular' AND o.sheduleType <> 'One Time'))
         AND x.d IS NOT NULL
@@ -2074,8 +2072,10 @@ const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate
           SELECT 1 FROM orderpauseddates pod
           WHERE pod.orderId = o.id AND DATE(pod.pauseDate) = x.d
         )
-       AND os.grpStatus = 'Active' 
-      ORDER BY o.id ASC
+       AND os.grpStatus = 'Active'
+        AND (p.id IS NULL OR (p.status = 'Ordered' AND COALESCE(p.isConfirmed, 0) = 0))
+      ORDER BY o.id ASC, p.id ASC
+      LIMIT 1
     `,
     [packageDate, alaCarteDate, userId]
   );
@@ -2266,6 +2266,17 @@ const getPendingConfirmationOrderDao = async (
   const openAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 0 : POPUP_OPEN_HOUR);
   const closeAt = colomboTimeToDate(today, POPUP_IGNORE_TIME_WINDOW ? 24 : POPUP_CLOSE_HOUR);
 
+  // Recurring / subscription check runs in parallel with the old query (one DB round trip
+  // of waiting instead of two). Its failure must never break the old popup.
+  const deliveriesPromise = getSubscriptionDeliveriesOnDate(
+    userId,
+    sheduleDatePackage,
+    sheduleDateAlacarte
+  ).catch((err) => {
+    console.error("[pending-confirmation] subscription check failed:", err.message);
+    return [];
+  });
+
   const [rows] = await collectionofficer.promise().query(
     `
       SELECT
@@ -2304,46 +2315,22 @@ const getPendingConfirmationOrderDao = async (
     ]
   );
 
-  if (!rows.length) {
-    let deliveries = [];
-    try {
-      deliveries = await getSubscriptionDeliveriesOnDate(userId, sheduleDatePackage, sheduleDateAlacarte);
-    } catch (err) {
-      console.error("[pending-confirmation] subscription check failed:", err.message);
-    }
+  const deliveries = await deliveriesPromise;
 
-    const subscriptionPopup = (extra) => ({
+  if (!rows.length && deliveries.length) {
+    // The query already returns only one pending delivery (no extra query per order)
+    const d = deliveries[0];
+    return {
       visibleSince: new Date(Math.min(openAt.getTime(), now.getTime())),
       msUntilClose: Math.max(closeAt.getTime() - now.getTime(), 0),
-      ...extra,
-    });
-
-    for (const d of deliveries) {
-      if (d.processOrderId) {
-        const [po] = await collectionofficer.promise().query(
-          `SELECT id, invNo FROM processorders
-           WHERE id = ? AND status = ? AND COALESCE(isConfirmed, 0) = ?`,
-          [d.processOrderId, POPUP_ORDER_STATUS, POPUP_IS_CONFIRMED_VALUE]
-        );
-        if (!po.length) continue;
-        return subscriptionPopup({
-          processOrderId: po[0].id,
-          invoiceNumber: po[0].invNo,
-          sheduleDate: d.sheduleDate,
-          ordType: d.ordType,
-          orderType: getPopupOrderType(d.ordType, d.sheduleType),
-        });
-      }
-
-      return subscriptionPopup({
-        processOrderId: null,
-        invoiceNumber: null,
-        subscriptionOrderId: d.orderId,
-        sheduleDate: d.sheduleDate,
-        ordType: d.ordType,
-        orderType: getPopupOrderType(d.ordType, d.sheduleType),
-      });
-    }
+      processOrderId: d.processOrderId || null,
+      invoiceNumber: d.invoiceNumber || null,
+      // no processorders row yet -> the page loads it by orderId + date
+      ...(!d.processOrderId && { subscriptionOrderId: d.orderId }),
+      sheduleDate: d.sheduleDate,
+      ordType: d.ordType,
+      orderType: getPopupOrderType(d.ordType, d.sheduleType),
+    };
   }
 
   if (!rows.length) {
