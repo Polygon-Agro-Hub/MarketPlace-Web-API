@@ -2932,87 +2932,116 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   }
 };
 
-const getPausableDatesDao = (userId, subscriptionId) =>
-  new Promise((resolve, reject) => {
-    const sql = `
-      SELECT
-        os.id AS subscriptionId,
-        os.orderId AS orderId,
-        os.allSheduleDates AS allSheduleDates,
-        os.lastSheduleDate AS validUntil
-      FROM ordersubcriptions os
-      INNER JOIN orders o ON o.id = os.orderId
-      WHERE os.id = ?
-        AND o.userId = ?
-      LIMIT 1
-    `;
+const PAUSE_MIN_GAP_DAYS = 4;
+const PAUSE_MAX_ORDERS = 4;
 
-    collectionofficer.query(sql, [subscriptionId, userId], (err, rows) => {
-      if (err) return reject(`Error fetching pausable dates: ${err}`);
-      if (!rows.length) return reject('Recurring order not found');
+const toColomboYMD = (d) =>
+  d instanceof Date
+    ? d.toLocaleDateString("en-CA", { timeZone: "Asia/Colombo" })
+    : String(d).trim().slice(0, 10);
 
-      const { subscriptionId, orderId, allSheduleDates, validUntil } = rows[0];
+// Scheduled dates at least `minGap` days away and within the subscription
+const getUpcomingDates = (raw, lastDate, minGap = PAUSE_MIN_GAP_DAYS) => {
+  let dates = raw || [];
+  if (typeof raw === "string") {
+    try {
+      dates = JSON.parse(raw);
+    } catch {
+      dates = raw.split(",");
+    }
+  }
+  if (!Array.isArray(dates)) dates = [];
 
-      // Normalise to YYYY-MM-DD (Sri Lanka time)
-      const toYMD = (d) => {
-        if (d instanceof Date) {
-          return d.toLocaleDateString('en-CA', { timeZone: 'Asia/Colombo' });
-        }
-        return String(d).trim().slice(0, 10);
-      };
+  const cutoff = getColomboDateString(new Date(), minGap);
+  const last = lastDate ? toColomboYMD(lastDate) : null;
 
-      // Column may be a JSON array (already parsed or string) or comma-separated
-      let dates = [];
-      if (Array.isArray(allSheduleDates)) {
-        dates = allSheduleDates;
-      } else if (typeof allSheduleDates === 'string' && allSheduleDates.trim()) {
-        try {
-          const parsed = JSON.parse(allSheduleDates);
-          dates = Array.isArray(parsed) ? parsed : [];
-        } catch {
-          dates = allSheduleDates.split(',');
-        }
-      }
+  return [...new Set(dates.map(toColomboYMD))]
+    .filter((d) => SUBSCRIPTION_DATE_RE.test(d) && d >= cutoff && (!last || d <= last))
+    .sort();
+};
 
-      // Cutoff = today + 3 days (orders inside 3 days are already processing/confirmed)
-      const cutoffDate = new Date();
-      cutoffDate.setDate(cutoffDate.getDate() + 3);
-      const cutoff = toYMD(cutoffDate);
+const getNextOrderDateDao = async (orderId) => {
+  const db = collectionofficer.promise();
+  const [[sub]] = await db.query(
+    "SELECT allSheduleDates, lastSheduleDate FROM ordersubcriptions WHERE orderId = ? LIMIT 1",
+    [orderId]
+  );
+  if (!sub) return null;
 
-      const upcoming = [...new Set(dates.map(toYMD))]
-        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= cutoff)
-        .sort();
+  const [paused] = await db.query(
+    "SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS d FROM orderpauseddates WHERE orderId = ?",
+    [orderId]
+  );
+  const pausedSet = new Set(paused.map((p) => p.d));
 
-      resolve({
-        orderId,
-        validUntil: validUntil ? toYMD(validUntil) : null,
-        pausableDates: upcoming.slice(0, 4),
-        nextOrderDate: upcoming[4] || null, // first date after the 4 pausable ones
-      });
-    });
-  });
+  // at least 3 days away, so the "confirm by" date hasn't passed
+  return getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
+    .find((d) => !pausedSet.has(d)) || null;
+};
 
-const insertOrderPausedDates = (orderId, pauseDates) => {
-  return new Promise((resolve, reject) => {
-    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
-      return reject("No pause dates provided");
+const getPausableDatesDao = async (userId, subscriptionId) => {
+  const [rows] = await collectionofficer.promise().query(
+    `SELECT os.id AS subscriptionId, os.orderId, os.allSheduleDates, os.lastSheduleDate
+       FROM ordersubcriptions os
+       JOIN orders o ON o.id = os.orderId
+      WHERE os.id = ? AND o.userId = ?
+      LIMIT 1`,
+    [subscriptionId, userId]
+  );
+  // thrown as a string because the existing controller checks for this exact value
+  if (!rows.length) throw "Recurring order not found";
+
+  const sub = rows[0];
+  const upcoming = getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate);
+
+  return {
+    subscriptionId: sub.subscriptionId,
+    orderId: sub.orderId,
+    validUntil: sub.lastSheduleDate ? toColomboYMD(sub.lastSheduleDate) : null,
+    pausableDates: upcoming.slice(0, PAUSE_MAX_ORDERS),
+    nextOrderDate: upcoming[PAUSE_MAX_ORDERS] || null,
+  };
+};
+
+const pauseSubscriptionDao = ({ orderId, userId, pauseDates }) =>
+  withTransaction(async (conn) => {
+    // Lock the row so two requests can't pause the same subscription
+    const [rows] = await conn.query(
+      `SELECT os.id, os.allSheduleDates, os.lastSheduleDate, os.grpStatus
+         FROM ordersubcriptions os
+         JOIN orders o ON o.id = os.orderId
+        WHERE os.orderId = ? AND o.userId = ? AND o.ordType = 'Subscription'
+        LIMIT 1
+        FOR UPDATE`,
+      [orderId, userId]
+    );
+    if (!rows.length) throw codedError("NOT_FOUND", "Subscription not found");
+
+    const sub = rows[0];
+    if ((sub.grpStatus || "Active") !== "Active") {
+      throw codedError("NOT_PAUSABLE", "This subscription can't be paused");
     }
 
-    const sql = `
-      INSERT INTO orderpauseddates (orderId, pauseDate)
-      VALUES ?
-    `;
+    // Requested dates must be the first N available dates, as selected in the UI
+    const allowed = getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate)
+      .slice(0, PAUSE_MAX_ORDERS);
+    const requested = [...new Set(pauseDates)].sort();
+    if (requested.some((d, i) => d !== allowed[i])) {
+      throw codedError("INVALID_DATES", "Selected dates are no longer available");
+    }
 
-    // one [orderId, pauseDate] row per selected date
-    const values = pauseDates.map((date) => [orderId, date]);
+    const [result] = await conn.query(
+      "INSERT INTO orderpauseddates (orderId, pauseDate) VALUES ?",
+      [requested.map((d) => [orderId, d])]
+    );
 
-    // bulk insert: the single `?` takes the array of rows, so it goes in as [values]
-    collectionofficer.query(sql, [values], (err, result) => {
-      if (err) return reject(err);
-      resolve(result); // result.affectedRows = number of dates saved
-    });
+    await conn.query(
+      "UPDATE ordersubcriptions SET grpStatus = 'Paused' WHERE id = ?",
+      [sub.id]
+    );
+
+    return { savedCount: result.affectedRows };
   });
-};
 
 const hasPausedDates = (orderId) => {
   return new Promise((resolve, reject) => {
@@ -3085,7 +3114,9 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
-  insertOrderPausedDates,
-  hasPausedDates,
-  cancelSubscriptionByOrderId
+   pauseSubscriptionDao,
+   hasPausedDates,
+   cancelSubscriptionByOrderId,
+  pauseSubscriptionDao,
+  getNextOrderDateDao
 };
