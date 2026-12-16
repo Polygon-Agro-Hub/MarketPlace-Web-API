@@ -943,6 +943,7 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         p.deliveryCharge,
         p.isCoupon,
         p.couponType,
+        p.curDlvrCharge,
         (p.isCoupon = 1 AND p.couponType LIKE 'Free Delivery') AS isFreeDeliveryCoupon,
         p.invNo AS invoiceNo,
         u.buyerType,
