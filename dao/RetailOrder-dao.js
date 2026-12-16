@@ -2074,6 +2074,7 @@ const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate
           SELECT 1 FROM orderpauseddates pod
           WHERE pod.orderId = o.id AND DATE(pod.pauseDate) = x.d
         )
+       AND os.grpStatus = 'Active' 
       ORDER BY o.id ASC
     `,
     [packageDate, alaCarteDate, userId]
