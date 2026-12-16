@@ -2180,8 +2180,8 @@ const insertSubscriptionDeliveryProcessOrder = async (
   const qrCode = confirmed ? await generateAndUploadInvoiceQRCode(invNo) : null;
   const price = toNum(packPrice);
   const paidByCredit = toNum(params.templateCreditPaid) > 0 && toNum(params.templateMoneyPaid) <= 0;
-  const creditPaid = confirmed && paidByCredit ? price : 0;
-  const moneyPaid = confirmed && !paidByCredit ? price : 0;
+  const creditPaid = paidByCredit ? price : 0;
+  const moneyPaid = paidByCredit ? 0 : price;
 
   try {
     const [result] = await conn.query(
@@ -2197,8 +2197,8 @@ const insertSubscriptionDeliveryProcessOrder = async (
         orderId,
         invNo,
         paymentMethod,
-        confirmed ? 1 : 0,
-        confirmed ? price : 0,
+        1,
+        price,
         creditPaid,
         moneyPaid,
         confirmed ? "Ordered" : "Cancelled",
@@ -2832,7 +2832,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       `SELECT po.id, po.status, po.paymentMethod, po.creditPaid,
               COALESCE(po.moneyPaid, 0) AS moneyPaid,
               COALESCE(po.isConfirmed, 0) AS isConfirmed,
-              o.id AS orderId, o.ordType
+              o.id AS orderId, o.ordType, o.sheduleType
        FROM processorders po
        INNER JOIN orders o ON o.id = po.orderId
        WHERE po.id = ? AND o.userId = ?
@@ -2887,10 +2887,15 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       );
     }
 
+    // Regular recurring order (may be placed without paying): cancel clears every payment field
+    const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
+
     await conn.query(
-      isFullyCreditOrder
-        ? `UPDATE processorders SET status = 'Cancelled', creditPaid = 0, isPaid = 0, amount = 0 WHERE id = ?`
-        : `UPDATE processorders SET status = 'Cancelled', creditPaid = 0 WHERE id = ?`,
+      isRecurringOrder
+        ? `UPDATE processorders SET status = 'Cancelled', isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0 WHERE id = ?`
+        : isFullyCreditOrder
+          ? `UPDATE processorders SET status = 'Cancelled', creditPaid = 0, isPaid = 0, amount = 0 WHERE id = ?`
+          : `UPDATE processorders SET status = 'Cancelled', creditPaid = 0 WHERE id = ?`,
       [processOrderId]
     );
 
