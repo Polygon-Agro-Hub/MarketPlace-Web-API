@@ -419,7 +419,11 @@ const getRecurringScheduledPreviousOrdersDao = (userId, sourceOrderId) =>
         o.sheduleTime AS scheduleTime,
         o.delivaryMethod AS deliveryType,
         o.sheduleType AS scheduleType,
-        po.fulltotal AS fullTotal,
+        CASE
+          WHEN LOWER(TRIM(po.status)) = 'Delivered'
+            THEN COALESCE(po.fulltotal, 0) + COALESCE(po.curDlvrCharge, 0)
+          ELSE po.fulltotal
+        END AS fullTotal,
         po.invNo AS invoiceNo,
         po.status AS processStatus,
         po.isFinalized AS isFinalized
