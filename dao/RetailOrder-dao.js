@@ -1231,7 +1231,18 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
             mp.displayName AS name,
             mp.packageFee AS unitPrice,
             op.qty AS quantity,
-            (mp.packageFee * op.qty) AS amount
+            COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS amount
           FROM orderpackage op
           JOIN marketplacepackages mp ON op.packageId = mp.id
           WHERE op.orderId = ?
@@ -1340,7 +1351,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         if (Array.isArray(familyPackItems)) {
           familyPackItems.forEach(item => {
             const qty = parseInt(item.quantity) || 1;
-            const unitPrice = parseFloat(item.unitPrice) || 0;
+            const unitPrice = parseFloat(item.amount) || 0;
 
             for (let i = 0; i < qty; i++) {
               processedFamilyPackItems.push({
