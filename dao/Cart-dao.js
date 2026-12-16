@@ -752,8 +752,11 @@ const evaluateCoupon = async (
       throw new CouponError("You have already redeemed this voucher.", "VOUCHER_ALREADY_USED");
     }
   } else if (coupon.category === "Giveaway") {
-    if (userUsed > 0 || (Number(coupon.usedCount) || 0) > 0) {
+    if (userUsed > 0) {
       throw new CouponError("You have already used this voucher.", "COUPON_GIVEAWAY_ALREADY_USED");
+    }
+    if ((Number(coupon.usedCount) || 0) > 0) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
     }
   }
 
@@ -853,7 +856,7 @@ exports.reserveCouponWithTransaction = async (
       [coupon.id]
     );
     if (result.affectedRows === 0) {
-      throw new CouponError("You have already used this voucher.", "COUPON_GIVEAWAY_ALREADY_USED");
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
     }
   }
 
