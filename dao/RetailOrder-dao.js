@@ -2038,6 +2038,7 @@ const getSubscriptionDeliveriesOnDate = async (userId, packageDate, alaCarteDate
       SELECT
         o.id AS orderId,
         o.ordType,
+        o.sheduleType,
         os.id AS subscriptionId,
         x.d AS sheduleDate,
         (
@@ -2210,6 +2211,12 @@ const insertSubscriptionDeliveryProcessOrder = async (
   }
 };
 
+const getPopupOrderType = (ordType, sheduleType) => {
+  if (ordType === "Subscription") return "Subscription";
+  if (sheduleType && String(sheduleType).trim().toLowerCase() !== "one time") return "Recurring";
+  return "One Time";
+};
+
 const isFirstProcessOrderOfOrder = async (conn, orderId, processOrderId) => {
 
   const [rows] = await conn.query("SELECT MIN(id) AS firstId FROM processorders WHERE orderId = ?", [orderId]);
@@ -2248,7 +2255,10 @@ const getPendingConfirmationOrderDao = async (
       SELECT
         po.id AS processOrderId,
         po.invNo AS invoiceNumber,
-        o.createdAt AS readyAt
+        o.createdAt AS readyAt,
+        o.ordType,
+        o.sheduleType,
+        DATE_FORMAT(po.sheduleDate, '%Y-%m-%d') AS sheduleDate
       FROM processorders po
       JOIN orders o ON o.id = po.orderId
       WHERE po.status = ?
@@ -2300,7 +2310,13 @@ const getPendingConfirmationOrderDao = async (
           [d.processOrderId, POPUP_ORDER_STATUS, POPUP_IS_CONFIRMED_VALUE]
         );
         if (!po.length) continue;
-        return subscriptionPopup({ processOrderId: po[0].id, invoiceNumber: po[0].invNo });
+        return subscriptionPopup({
+          processOrderId: po[0].id,
+          invoiceNumber: po[0].invNo,
+          sheduleDate: d.sheduleDate,
+          ordType: d.ordType,
+          orderType: getPopupOrderType(d.ordType, d.sheduleType),
+        });
       }
 
       return subscriptionPopup({
@@ -2309,6 +2325,7 @@ const getPendingConfirmationOrderDao = async (
         subscriptionOrderId: d.orderId,
         sheduleDate: d.sheduleDate,
         ordType: d.ordType,
+        orderType: getPopupOrderType(d.ordType, d.sheduleType),
       });
     }
   }
@@ -2331,6 +2348,9 @@ const getPendingConfirmationOrderDao = async (
   return {
     processOrderId: rows[0].processOrderId,
     invoiceNumber: rows[0].invoiceNumber,
+    sheduleDate: rows[0].sheduleDate,
+    ordType: rows[0].ordType,
+    orderType: getPopupOrderType(rows[0].ordType, rows[0].sheduleType),
     visibleSince,
     msUntilClose: Math.max(closeAt.getTime() - now.getTime(), 0),
   };
@@ -2403,9 +2423,19 @@ const saveConfirmation = async (conn, {
   moneyPaid,
   transactionId,
 }) => {
+  const [[qrRow]] = await conn.query(
+    `SELECT invNo, qrCode FROM processorders WHERE id = ?`,
+    [processOrderId]
+  );
+  let qrCode = qrRow?.qrCode || null;
+  if (!qrCode && qrRow?.invNo) {
+    qrCode = await generateAndUploadInvoiceQRCode(qrRow.invNo);
+  }
+
   const [result] = await conn.query(
     `UPDATE processorders
      SET isConfirmed = 1,
+         qrCode = COALESCE(qrCode, ?),
          paymentMethod = ?,
          isPaid = ?,
          amount = ?,
@@ -2414,6 +2444,7 @@ const saveConfirmation = async (conn, {
          transactionId = COALESCE(?, transactionId)
      WHERE id = ?`,
     [
+      qrCode,
       paymentMethod,
       isPaid ? 1 : 0,
       amount,
@@ -2425,6 +2456,7 @@ const saveConfirmation = async (conn, {
   );
   console.log("[Order Confirmation DB] processorders update:", {
     processOrderId,
+    qrGenerated: !qrRow?.qrCode && !!qrCode,
     affectedRows: result.affectedRows,
     changedRows: result.changedRows,
   });
