@@ -74,7 +74,18 @@ exports.getFamilyPackItemsDAO = (orderId) => {
         mp.id AS packageId,
         mp.displayName AS name,
         op.reviewValue,
-        mp.packageFee AS amount
+        COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS amount
       FROM orderpackage op
       JOIN marketplacepackages mp ON op.packageId = mp.id
       WHERE op.orderId = ?

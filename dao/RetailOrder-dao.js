@@ -179,6 +179,10 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         o.ordType AS ordType,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.deliveryCharge AS deliveryCharge,
+        po.curDlvrCharge AS curDlvrCharge,
+        po.isCoupon AS isCoupon,
+        po.couponType AS couponType,
         po.invNo AS invoiceNo,
         po.isFinalized AS isFinalized,
         po.status AS processStatus,
@@ -315,6 +319,15 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 recurringPackageNames: order.recurringPackageNames || null,
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
+                // Lets the web show the same total as the order details:
+                // delivered orders use curDlvrCharge instead of deliveryCharge
+                deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
+                curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
+                isFreeDeliveryCoupon:
+                  !!order.isCoupon &&
+                  ['free delivery', 'free delivary'].includes(
+                    String(order.couponType || '').trim().toLowerCase()
+                  ),
                 createdAt: order.createdAt || 'N/A',
                 grpStatus: order.recurringStatus || null,
                 recurringStatus: order.recurringStatus || null,
@@ -1231,7 +1244,18 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
             mp.displayName AS name,
             mp.packageFee AS unitPrice,
             op.qty AS quantity,
-            (mp.packageFee * op.qty) AS amount
+            COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS amount
           FROM orderpackage op
           JOIN marketplacepackages mp ON op.packageId = mp.id
           WHERE op.orderId = ?
@@ -1340,7 +1364,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         if (Array.isArray(familyPackItems)) {
           familyPackItems.forEach(item => {
             const qty = parseInt(item.quantity) || 1;
-            const unitPrice = parseFloat(item.unitPrice) || 0;
+            const unitPrice = parseFloat(item.amount) || 0;
 
             for (let i = 0; i < qty; i++) {
               processedFamilyPackItems.push({
@@ -1975,7 +1999,8 @@ const POPUP_UTC_OFFSET = "+05:30";
 
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
-const POPUP_IGNORE_TIME_WINDOW = true;
+// true = popup open all day.
+const POPUP_IGNORE_TIME_WINDOW = false;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;
@@ -2873,11 +2898,12 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     const isCard = (po.paymentMethod || "").toLowerCase() === "card";
     const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
 
-    if (isRecurringOrder && Number(po.isPaid) === 1) {
+    if (isRecurringOrder && Number(po.isPaid) === 1 && round2(toNum(po.creditPaid)) <= 0) {
       await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
       await conn.commit();
       return { status: "Cancelled", creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
     }
+    const isUnpaidRecurringOrder = isRecurringOrder && Number(po.isPaid) !== 1;
 
     const creditRefund = round2(toNum(po.creditPaid));
 
@@ -2892,9 +2918,8 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       );
     }
 
-    // Regular recurring order not paid yet (isPaid = 0): cancel clears every payment field
     await conn.query(
-      isRecurringOrder
+      isUnpaidRecurringOrder
         ? `UPDATE processorders SET status = 'Cancelled', isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0 WHERE id = ?`
         : isFullyCreditOrder
           ? `UPDATE processorders SET status = 'Cancelled', creditPaid = 0, isPaid = 0, amount = 0 WHERE id = ?`
@@ -2948,13 +2973,14 @@ const getUpcomingDates = (raw, lastDate, minGap = PAUSE_MIN_GAP_DAYS) => {
     .sort();
 };
 
-const getNextOrderDateDao = async (orderId) => {
+const getPauseSummaryDao = async (orderId) => {
   const db = collectionofficer.promise();
+
   const [[sub]] = await db.query(
     "SELECT allSheduleDates, lastSheduleDate FROM ordersubcriptions WHERE orderId = ? LIMIT 1",
     [orderId]
   );
-  if (!sub) return null;
+  if (!sub) return { nextOrderDate: null, pausedUntilEnd: false };
 
   const [paused] = await db.query(
     "SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS d FROM orderpauseddates WHERE orderId = ?",
@@ -2962,9 +2988,20 @@ const getNextOrderDateDao = async (orderId) => {
   );
   const pausedSet = new Set(paused.map((p) => p.d));
 
-  // at least 3 days away, so the "confirm by" date hasn't passed
-  return getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-    .find((d) => !pausedSet.has(d)) || null;
+  // mysql2 returns JSON columns already parsed; the string check is a fallback
+  const allDates =
+    typeof sub.allSheduleDates === "string"
+      ? JSON.parse(sub.allSheduleDates)
+      : sub.allSheduleDates || [];
+  const finalDate = allDates.map(toColomboYMD).sort().pop();
+  const pausedUntilEnd = !!finalDate && pausedSet.has(finalDate);
+
+  const nextOrderDate = pausedUntilEnd
+    ? null
+    : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
+        .find((d) => !pausedSet.has(d)) || null;
+
+  return { nextOrderDate, pausedUntilEnd };
 };
 
 const getPausableDatesDao = async (userId, subscriptionId) => {
@@ -3046,30 +3083,34 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const cancelSubscriptionByOrderId = ({ orderId, cancelFee = 200.00 }) => {
-  return new Promise((resolve, reject) => {
-    if (!orderId) {
-      return reject("orderId is required");
-    }
+const cancelSubscriptionByOrderId = async ({ orderId, userId, cancelFee }) => {
+  const db = collectionofficer.promise();
 
-    const sql = `
-      UPDATE ordersubcriptions
-      SET grpStatus = 'Cancelled',
-          cancelFee = ?
-      WHERE orderId = ?
-        AND grpStatus = 'Active'
-    `;
+  const [result] = await db.query(
+    `UPDATE ordersubcriptions os
+       JOIN orders o ON o.id = os.orderId
+        SET os.grpStatus = 'Cancelled',
+            os.cancelFee = ?
+      WHERE os.orderId = ?
+        AND o.userId = ?
+        AND COALESCE(os.grpStatus, 'Active') IN ('Active', 'Paused')`,
+    [toNum(cancelFee), orderId, userId]
+  );
 
-    collectionofficer.query(sql, [toNum(cancelFee), orderId], (err, result) => {
-      if (err) return reject(err);
+  if (result.affectedRows > 0) return result;
 
-      if (result.affectedRows === 0) {
-        return reject(`No active subscription found for orderId: ${orderId}`);
-      }
+  // Nothing updated: find out why
+  const [[sub]] = await db.query(
+    `SELECT os.grpStatus
+       FROM ordersubcriptions os
+       JOIN orders o ON o.id = os.orderId
+      WHERE os.orderId = ? AND o.userId = ?
+      LIMIT 1`,
+    [orderId, userId]
+  );
 
-      resolve(result);
-    });
-  });
+  if (!sub) throw codedError("NOT_FOUND", "Subscription not found");
+  throw codedError("NOT_CANCELLABLE", `Subscription is already ${sub.grpStatus}`);
 };
 
 // Export the DAO
@@ -3106,5 +3147,5 @@ module.exports = {
    hasPausedDates,
    cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
-  getNextOrderDateDao
+  getPauseSummaryDao
 };
