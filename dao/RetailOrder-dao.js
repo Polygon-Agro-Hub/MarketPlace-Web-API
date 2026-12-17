@@ -179,6 +179,10 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         o.ordType AS ordType,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.deliveryCharge AS deliveryCharge,
+        po.curDlvrCharge AS curDlvrCharge,
+        po.isCoupon AS isCoupon,
+        po.couponType AS couponType,
         po.invNo AS invoiceNo,
         po.isFinalized AS isFinalized,
         po.status AS processStatus,
@@ -315,6 +319,15 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 recurringPackageNames: order.recurringPackageNames || null,
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
+                // Lets the web show the same total as the order details:
+                // delivered orders use curDlvrCharge instead of deliveryCharge
+                deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
+                curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
+                isFreeDeliveryCoupon:
+                  !!order.isCoupon &&
+                  ['free delivery', 'free delivary'].includes(
+                    String(order.couponType || '').trim().toLowerCase()
+                  ),
                 createdAt: order.createdAt || 'N/A',
                 grpStatus: order.recurringStatus || null,
                 recurringStatus: order.recurringStatus || null,
