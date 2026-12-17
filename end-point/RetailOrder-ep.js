@@ -30,16 +30,24 @@ exports.getRetailOrderHistory = async (req, res) => {
   try {
     const { userId } = req.user;
     const filter = req.query.filter || 'this-week';
+    const scheduleType = req.query.scheduleType || 'one-time';
     const page = parseInt(req.query.page || '1', 10);
     const limit = parseInt(req.query.limit || '10', 10);
+
+    if (!['one-time', 'recurring'].includes(scheduleType)) {
+      return res.status(400).json({
+        status: false,
+        message: 'Invalid scheduleType parameter. Use one-time or recurring.',
+      });
+    }
 
     // Basic guards
     if (isNaN(page) || page < 1) return res.status(400).json({ status: false, message: 'Invalid page parameter.' });
     if (isNaN(limit) || limit < 1) return res.status(400).json({ status: false, message: 'Invalid limit parameter.' });
 
-    console.log(`Fetching order history — userId: ${userId}, filter: ${filter}, page: ${page}, limit: ${limit}`);
+    console.log(`Fetching order history — userId: ${userId}, scheduleType: ${scheduleType}, filter: ${filter}, page: ${page}, limit: ${limit}`);
 
-    const result = await RetailOrderDao.getRetailOrderHistoryDao(userId, filter, page, limit);
+    const result = await RetailOrderDao.getRetailOrderHistoryDao(userId, filter, scheduleType, page, limit);
 
     res.status(200).json({
       status: true,
@@ -52,6 +60,55 @@ exports.getRetailOrderHistory = async (req, res) => {
     res.status(500).json({
       status: false,
       message: 'Failed to fetch order history.',
+    });
+  }
+};
+
+exports.getRecurringOrderDetails = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { processOrderId } = req.params;
+
+    if (!processOrderId || Number.isNaN(Number(processOrderId))) {
+      return res.status(400).json({
+        status: false,
+        message: 'Invalid recurring order ID.',
+      });
+    }
+
+    const result = await RetailOrderDao.getRecurringOrderDetailsDao(
+      userId,
+      Number(processOrderId),
+    );
+
+    const previousOrders =
+      await RetailOrderDao.getRecurringScheduledPreviousOrdersDao(
+        userId,
+        result.sourceOrderId,
+      );
+
+    // true if pause dates are already saved for this order
+    const pausedFlag = await RetailOrderDao.hasPausedDates(
+      result.header.orderId,
+    );
+
+    const pauseSummary = await RetailOrderDao.getPauseSummaryDao(result.header.orderId);
+
+    return res.status(200).json({
+      status: true,
+      message: 'Recurring order details fetched successfully.',
+      recurringOrder: {
+        ...result.header,
+        hasPausedDates: pausedFlag,
+        ...pauseSummary,
+      },
+      orders: previousOrders,
+    });
+  } catch (err) {
+    console.error('Error fetching recurring order details:', err);
+    return res.status(404).json({
+      status: false,
+      message: err.message || 'Recurring order not found.',
     });
   }
 };
@@ -433,6 +490,13 @@ exports.checkCouponAvalability = async (req, res) => {
         return fail(400, "The coupon has already reached its maximum number of uses.");
       }
       if (usage.userUsed > 0) return fail(400, "You have already redeemed this voucher.");
+    } else if (couponData.category === 'Giveaway') {
+      if (usage.userUsed > 0) {
+        return fail(400, "You have already used this voucher.");
+      }
+      if ((Number(couponData.usedCount) || 0) > 0) {
+        return fail(400, "The coupon has already reached its maximum number of uses.");
+      }
     }
 
     const isPercentage = couponData.type === 'Percentage';
@@ -618,6 +682,57 @@ exports.getPendingConfirmationOrder = async (req, res) => {
   }
 };
 
+const sendSubscriptionDeliveryError = (res, err, fallbackMessage) => {
+  const known = {
+    NOT_FOUND: [404, "Order not found"],
+    ALREADY_CONFIRMED: [409, "Order already confirmed"],
+    ALREADY_CANCELLED: [409, "Order is already cancelled"],
+    NOT_CONFIRMABLE: [409, "This order can no longer be confirmed"],
+  }[err?.code];
+  if (known) return res.status(known[0]).json({ status: false, code: err.code, message: known[1] });
+  console.error("[Subscription Delivery]", fallbackMessage, err);
+  return res.status(500).json({ status: false, message: fallbackMessage });
+};
+
+exports.getSubscriptionDeliveryConfirmation = async (req, res) => {
+  try {
+    const { userId, buyerType } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.getSubscriptionDeliveryConfirmationDao({
+      orderId,
+      sheduleDate,
+      userId,
+      buyerType,
+    });
+    if (!data) return res.status(404).json({ status: false, message: "Order not found" });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to load order confirmation");
+  }
+};
+
+exports.confirmSubscriptionDelivery = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.saveSubscriptionDeliveryDao({ orderId, sheduleDate, userId, confirmed: true });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to confirm order");
+  }
+};
+
+exports.cancelSubscriptionDelivery = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId, sheduleDate } = req.params;
+    const data = await RetailOrderDao.saveSubscriptionDeliveryDao({ orderId, sheduleDate, userId, confirmed: false });
+    return res.status(200).json({ status: true, data });
+  } catch (err) {
+    return sendSubscriptionDeliveryError(res, err, "Failed to cancel order");
+  }
+};
+
 exports.confirmOrderConfirmation = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -632,6 +747,11 @@ exports.confirmOrderConfirmation = async (req, res) => {
 
     if (data.isConfirmed) {
       return res.status(409).json({ status: false, message: "Order already confirmed" });
+    }
+
+    if (data.summary.paymentType === "PREPAID") {
+      await RetailOrderDao.confirmSubscriptionDeliveryDao({ processOrderId, userId });
+      return res.json({ status: true, data: { confirmed: true } });
     }
 
     const { total, creditApplied = 0, paymentType } = data.summary;
@@ -818,6 +938,9 @@ exports.confirmOrderConfirmation = async (req, res) => {
     if (err.code === "INSUFFICIENT_CREDIT") {
       return res.status(409).json({ status: false, message: "Credit balance changed. Please review your order again." });
     }
+    if (err.code === "NOT_CONFIRMABLE") {
+      return res.status(409).json({ status: false, message: "This order can no longer be confirmed" });
+    }
     if (err.code === "AMOUNT_MISMATCH") {
       return res.status(409).json({
         status: false,
@@ -855,5 +978,116 @@ exports.cancelOrderConfirmation = async (req, res) => {
     }
     console.error("cancelOrderConfirmation:", err);
     return res.status(500).json({ status: false, message: "Failed to cancel order" });
+  }
+};
+
+exports.getPausableDates = async (req, res) => {
+  try {
+    const userId = req.user.userId;
+    const { subscriptionId } = req.params;
+
+    if (!subscriptionId || isNaN(Number(subscriptionId))) {
+      return res.status(400).json({
+        status: false,
+        message: 'A valid subscriptionId is required',
+      });
+    }
+
+    console.log('pausable-dates', { userId, subscriptionId }); // temporary
+
+    const result = await RetailOrderDao.getPausableDatesDao(userId, subscriptionId);
+
+    return res.status(200).json({
+      status: true,
+      message: 'Pausable dates fetched successfully',
+      data: result, // { subscriptionId, orderId, validUntil, pausableDates, nextOrderDate }
+    });
+  } catch (error) {
+    console.error('Error fetching pausable dates:', error);
+
+    if (error === 'Recurring order not found') {
+      return res.status(404).json({ status: false, message: error });
+    }
+
+    return res.status(500).json({
+      status: false,
+      message: 'Failed to fetch pausable dates',
+    });
+  }
+};
+
+exports.pauseOrderDates = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId, pauseDates } = req.body;
+
+    if (!orderId || Number.isNaN(Number(orderId))) {
+      return res.status(400).json({ status: false, message: "A valid orderId is required" });
+    }
+
+    if (!Array.isArray(pauseDates) || pauseDates.length === 0) {
+      return res.status(400).json({ status: false, message: "pauseDates must be a non-empty array" });
+    }
+
+    const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    if (pauseDates.some((d) => typeof d !== "string" || !dateRegex.test(d))) {
+      return res.status(400).json({ status: false, message: "Invalid date format. Use YYYY-MM-DD" });
+    }
+
+    const result = await RetailOrderDao.pauseSubscriptionDao({
+      orderId: Number(orderId),
+      userId,
+      pauseDates,
+    });
+
+    return res.status(201).json({
+      status: true,
+      message: "Subscription paused successfully",
+      savedCount: result.savedCount,
+      grpStatus: "Paused",
+    });
+  } catch (error) {
+    const httpStatus = { NOT_FOUND: 404, NOT_PAUSABLE: 409, INVALID_DATES: 400 }[error.code];
+    if (httpStatus) {
+      return res.status(httpStatus).json({ status: false, message: error.message });
+    }
+
+    console.error("Error pausing subscription:", error);
+    return res.status(500).json({ status: false, message: "Failed to save pause dates" });
+  }
+};
+
+exports.cancelSubscription = async (req, res) => {
+  try {
+    const { userId } = req.user;
+    const { orderId } = req.body;
+    const cancelFee = 2000.0;
+
+    if (!orderId) {
+      return res.status(400).json({ status: false, message: "orderId is required." });
+    }
+
+    const result = await RetailOrderDao.cancelSubscriptionByOrderId({
+      orderId,
+      userId,
+      cancelFee,
+    });
+
+    return res.status(200).json({
+      status: true,
+      message: "Subscription cancelled successfully.",
+      data: result,
+    });
+  } catch (err) {
+    const httpStatus = { NOT_FOUND: 404, NOT_CANCELLABLE: 409 }[err.code];
+    if (httpStatus) {
+      return res.status(httpStatus).json({ status: false, message: err.message });
+    }
+
+    console.error("Error cancelling subscription:", err);
+    return res.status(500).json({
+      status: false,
+      message: "An error occurred while cancelling the subscription.",
+    });
   }
 };

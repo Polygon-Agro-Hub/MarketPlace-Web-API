@@ -8,12 +8,14 @@ const orderPlacementService = require("../services/payment/order-placement.servi
 const RetailOrderDao = require("../dao/RetailOrder-dao");
 const UserDao = require("../dao/user-dao");
 const WalletDao = require("../dao/wallet-dao"); // NEW
+const OrderSubcriptionsEp = require("./OrderSubcriptions-ep");
 const {
   plantcare,
   collectionofficer,
   marketPlace,
   dash,
 } = require("../startup/database");
+const GiftVoucherService = require("../services/gift-voucher-service");
 const { PaymentsLk } = require("@payments-lk/node");
 
 const lk = new PaymentsLk(process.env.PAYMENTS_LK_SECRET_KEY);
@@ -90,8 +92,9 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
     buildingType, houseNo, street, cityName, buildingNo, buildingName,
     flatNumber, floorNumber, deliveryMethod, title, phoneCode1, phone1,
     phoneCode2, phone2, scheduleType, timeSlot, fullName, centerId,
-    couponValue = 0, isCoupon = false, geoLatitude = null, geoLongitude = null,
-    companycenterId, couponType = null, saveAs = null, selectedDays = null,
+    couponValue = 0, isCoupon = false, couponCode = null,
+    geoLatitude = null, geoLongitude = null,
+    companycenterId, saveAs = null, selectedDays = null,
     validPeriod = null,
   } = checkoutDetails;
 
@@ -109,6 +112,8 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       toDate(dateIso) === toDate(earliestPossibleDate)
       ? 1
       : 0;
+
+  let couponInfo = null; // set once the coupon is verified + claimed in the transaction
 
   const connection = await getConnection();
   try {
@@ -172,57 +177,61 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       );
     }
 
-    // 3. Process orders: one per schedule date. Only the first is the paying one.
-    const baseProcessOrderData = {
+    // 2b. Verify + claim the coupon inside the transaction
+    //     (locks the coupon row, re-checks every rule, usedCount + 1 for vouchers)
+    if (isCoupon && String(couponCode || "").trim()) {
+      const cartTotals = await CartDao.getCartCouponTotalsDao(cartId);
+      couponInfo = await CartDao.reserveCouponWithTransaction(connection, {
+        couponCode: String(couponCode).trim(),
+        userId,
+        deliveryMethod,
+        hasPackages,
+        cartTotals,
+      });
+    }
+
+    // 3. Process order: ONLY the first one (the paying order).
+    //    Remaining recurring orders are generated later from ordersubcriptions.allSheduleDates.
+    const firstDate = scheduleDates[0];
+    const isEarliestDate = toDate(firstDate) === toDate(earliestPossibleDate);
+
+    const processOrderData = {
       orderId,
       paymentMethod: "Card",
       status: "Ordered",
-      isCoupon: isCoupon ? 1 : 0,
-      couponValue: parseFloat(couponValue) || 0,
-      couponType: isCoupon ? couponType : null,
+      isCoupon: couponInfo ? 1 : 0,
+      couponId: couponInfo ? couponInfo.couponId : null,
+      couponType: couponInfo ? couponInfo.type : null,
+      couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
       total: parseFloat(grandTotal) + parseFloat(discountAmount) || 0,
       fullTotal: parseFloat(grandTotal) || 0,
       discount: parseFloat(discountAmount) || 0,
       deliveryCharge: parseFloat(deliveryCharge) || 0,
+      amount: parseFloat(grandTotal),
+      creditPaid,
+      moneyPaid,
+      isPaid: 1,                       // payment is confirmed at this point
+      transactionId: paymentId,
+      isPayingOrder: true,
+      isConfirmed: computeIsConfirmed(firstDate),
+      generateQr: isEarliestDate,      // no QR unless date == EPSD
+      sheduleDate: firstDate,
     };
 
-    const processOrderResults = [];
-    for (let index = 0; index < scheduleDates.length; index++) {
-      const dateIso = scheduleDates[index];
-      const isPayingOrder = !isRecurring || index === 0;
+    console.log("[PO insert]", processOrderData);
 
-      const processOrderData = isPayingOrder
-        ? {
-          ...baseProcessOrderData,
-          amount: parseFloat(grandTotal),
-          creditPaid,
-          moneyPaid,
-          isPaid: 1,                 // payment is confirmed at this point
-          transactionId: paymentId,
-          isPayingOrder: true,
-        }
-        : {
-          ...baseProcessOrderData,
-          amount: 0,
-          creditPaid: 0,
-          moneyPaid: 0,
-          isPaid: 0,                 // later recurring rows carry no payment
-          transactionId: null,
-          isPayingOrder: false,
-        };
+    const po = await CartDao.createProcessOrderWithTransaction(connection, processOrderData);
+    const processOrderResults = [po];
 
-      processOrderData.isConfirmed = computeIsConfirmed(dateIso);
-      processOrderData.sheduleDate = dateIso;
+    // 4. Items for the first process order only
+    await CartDao.saveOrderItemsWithTransaction(connection, orderId, po.insertId, cartItems);
 
-      console.log("[PO insert]", processOrderData)
-
-      const po = await CartDao.createProcessOrderWithTransaction(connection, processOrderData);
-      processOrderResults.push(po);
-    }
-
-    // 4. Items for every process order
-    for (const po of processOrderResults) {
-      await CartDao.saveOrderItemsWithTransaction(connection, orderId, po.insertId, cartItems);
+    // 4b. Recurring: one ordersubcriptions row holding every date
+    if (isRecurring) {
+      await CartDao.createOrderSubscriptionWithTransaction(connection, {
+        orderId,
+        scheduleDates,
+      });
     }
 
     // 5. Credit bonus + deduction (once, only the credit portion). Row-locked.
@@ -231,7 +240,14 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
 
     await commitTx(connection);
 
-    // 6. Clear the cart only now that the order exists
+    // 6. A voucher was used on this order -> send a random giveaway voucher.
+    //    Fire-and-forget, after the commit: an email failure never affects the order.
+    if (couponInfo && couponInfo.category === "Vouchers") {
+      GiftVoucherService.sendGiftVoucherToUser(userId)
+        .catch((e) => console.error("[PG] Gift voucher email failed:", e.message));
+    }
+
+    // 7. Clear the cart only now that the order exists
     CartDao.clearCart(cartId).catch((e) =>
       console.warn("[PG] Could not clear cart after order placement:", e.message)
     );
@@ -852,6 +868,13 @@ exports.handleWebhook = async (req, res) => {
       }
 
       return res.status(200).json({ received: true });
+    }
+
+    // Package subscriptions (SUB_...) are placed by their own endpoint, not the cart flow
+    if (OrderSubcriptionsEp.isSubscriptionReference(event.reference)) {
+      const subResult = await OrderSubcriptionsEp.handleSubscriptionWebhookEvent(event);
+      if (subResult.retry) unmarkPaymentProcessed(eventId);
+      return res.status(subResult.statusCode).json(subResult.body);
     }
 
     if (typeof event.reference === "string" && event.reference.startsWith("CNF_")) {

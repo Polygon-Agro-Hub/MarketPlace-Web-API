@@ -8,6 +8,7 @@ exports.getProductsByCategoryDao = (category, search, userId) => {
     let sql = `
         SELECT 
           m.id,
+          m.isEnable,
           m.displayName,
           m.normalPrice,
           m.discountedPrice,
@@ -33,7 +34,6 @@ exports.getProductsByCategoryDao = (category, search, userId) => {
         LEFT JOIN cart ct ON ct.userId = ?
         LEFT JOIN cartadditionalitems ca ON ca.cartId = ct.id AND ca.productId = m.id
         WHERE m.category = 'Retail'
-          AND m.isEnable = 1
       `;
 
     // userId param must come first — it's used in the LEFT JOIN above
@@ -218,7 +218,8 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
 exports.getAllProductDao = (search) => {
   return new Promise((resolve, reject) => {
     let sql = `
-      SELECT mp.id, mp.displayName, mp.description, mp.image, mp.packageFee AS subTotal
+      SELECT mp.id, mp.packageType, mp.displayName, mp.description, mp.image, mp.packageFee AS subTotal,
+        mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice
       FROM marketplacepackages mp
       LEFT JOIN definepackage dp ON mp.id = dp.packageId
       WHERE mp.status = 'Enabled' 
@@ -233,7 +234,8 @@ exports.getAllProductDao = (search) => {
     }
 
     sql += ` 
-    GROUP BY mp.id, mp.displayName, mp.description, mp.image, mp.packageFee
+    GROUP BY mp.id, mp.packageType, mp.displayName, mp.description, mp.image, mp.packageFee,
+      mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice
     ORDER BY mp.displayName ASC`;
 
     collectionofficer.query(sql, params, (err, results) => {
