@@ -1086,8 +1086,18 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        mp.packageFee AS productPrice,
-        mp.packageFee AS productPrice,
+        COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
