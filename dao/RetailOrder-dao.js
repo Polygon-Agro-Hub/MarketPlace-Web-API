@@ -2959,13 +2959,14 @@ const getUpcomingDates = (raw, lastDate, minGap = PAUSE_MIN_GAP_DAYS) => {
     .sort();
 };
 
-const getNextOrderDateDao = async (orderId) => {
+const getPauseSummaryDao = async (orderId) => {
   const db = collectionofficer.promise();
+
   const [[sub]] = await db.query(
     "SELECT allSheduleDates, lastSheduleDate FROM ordersubcriptions WHERE orderId = ? LIMIT 1",
     [orderId]
   );
-  if (!sub) return null;
+  if (!sub) return { nextOrderDate: null, pausedUntilEnd: false };
 
   const [paused] = await db.query(
     "SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS d FROM orderpauseddates WHERE orderId = ?",
@@ -2973,9 +2974,20 @@ const getNextOrderDateDao = async (orderId) => {
   );
   const pausedSet = new Set(paused.map((p) => p.d));
 
-  // at least 3 days away, so the "confirm by" date hasn't passed
-  return getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-    .find((d) => !pausedSet.has(d)) || null;
+  // mysql2 returns JSON columns already parsed; the string check is a fallback
+  const allDates =
+    typeof sub.allSheduleDates === "string"
+      ? JSON.parse(sub.allSheduleDates)
+      : sub.allSheduleDates || [];
+  const finalDate = allDates.map(toColomboYMD).sort().pop();
+  const pausedUntilEnd = !!finalDate && pausedSet.has(finalDate);
+
+  const nextOrderDate = pausedUntilEnd
+    ? null
+    : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
+        .find((d) => !pausedSet.has(d)) || null;
+
+  return { nextOrderDate, pausedUntilEnd };
 };
 
 const getPausableDatesDao = async (userId, subscriptionId) => {
@@ -3057,30 +3069,34 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const cancelSubscriptionByOrderId = ({ orderId, cancelFee = 200.00 }) => {
-  return new Promise((resolve, reject) => {
-    if (!orderId) {
-      return reject("orderId is required");
-    }
+const cancelSubscriptionByOrderId = async ({ orderId, userId, cancelFee }) => {
+  const db = collectionofficer.promise();
 
-    const sql = `
-      UPDATE ordersubcriptions
-      SET grpStatus = 'Cancelled',
-          cancelFee = ?
-      WHERE orderId = ?
-        AND grpStatus = 'Active'
-    `;
+  const [result] = await db.query(
+    `UPDATE ordersubcriptions os
+       JOIN orders o ON o.id = os.orderId
+        SET os.grpStatus = 'Cancelled',
+            os.cancelFee = ?
+      WHERE os.orderId = ?
+        AND o.userId = ?
+        AND COALESCE(os.grpStatus, 'Active') IN ('Active', 'Paused')`,
+    [toNum(cancelFee), orderId, userId]
+  );
 
-    collectionofficer.query(sql, [toNum(cancelFee), orderId], (err, result) => {
-      if (err) return reject(err);
+  if (result.affectedRows > 0) return result;
 
-      if (result.affectedRows === 0) {
-        return reject(`No active subscription found for orderId: ${orderId}`);
-      }
+  // Nothing updated: find out why
+  const [[sub]] = await db.query(
+    `SELECT os.grpStatus
+       FROM ordersubcriptions os
+       JOIN orders o ON o.id = os.orderId
+      WHERE os.orderId = ? AND o.userId = ?
+      LIMIT 1`,
+    [orderId, userId]
+  );
 
-      resolve(result);
-    });
-  });
+  if (!sub) throw codedError("NOT_FOUND", "Subscription not found");
+  throw codedError("NOT_CANCELLABLE", `Subscription is already ${sub.grpStatus}`);
 };
 
 // Export the DAO
@@ -3117,5 +3133,5 @@ module.exports = {
    hasPausedDates,
    cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
-  getNextOrderDateDao
+  getPauseSummaryDao
 };
