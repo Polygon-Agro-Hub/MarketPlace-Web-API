@@ -57,7 +57,7 @@ exports.getPostInvoiceDetails = async (req, res) => {
         };
       } else {
         // Not delivered yet (or no recorded charge): use the current city rate
-        deliveryChargeDetails = await PostInvoiceDao.getDeliveryChargeByCityDAO(
+        deliveryChargeDetails = await PostInvoiceDao.getOrderDeliveryChargeDAO(
           invoiceDetails.city,
         );
       }

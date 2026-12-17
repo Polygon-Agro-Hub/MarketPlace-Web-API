@@ -650,10 +650,10 @@ exports.getCartCouponTotalsDao = async (cartId) => {
   const [pkgRows, itemRows] = await Promise.all([
     runQuery(
       collectionofficer,
-      `SELECT COALESCE(SUM((MP.productPrice + MP.packingFee + MP.serviceFee) * CP.qty), 0) AS price
-         FROM cartpackage CP
-         JOIN marketplacepackages MP ON MP.id = CP.packageId
-        WHERE CP.cartId = ?`,
+      `SELECT COALESCE(SUM(MP.packageFee * CP.qty), 0) AS price
+      FROM cartpackage CP
+      JOIN marketplacepackages MP ON MP.id = CP.packageId
+      WHERE CP.cartId = ?`,
       [cartId]
     ),
     runQuery(
@@ -751,6 +751,13 @@ const evaluateCoupon = async (
     if (userUsed > 0) {
       throw new CouponError("You have already redeemed this voucher.", "VOUCHER_ALREADY_USED");
     }
+  } else if (coupon.category === "Giveaway") {
+    if (userUsed > 0) {
+      throw new CouponError("You have already used this voucher.", "COUPON_GIVEAWAY_ALREADY_USED");
+    }
+    if ((Number(coupon.usedCount) || 0) > 0) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
   }
 
   // Minimum purchase, measured on the WHOLE cart (packages + products),
@@ -837,6 +844,20 @@ exports.reserveCouponWithTransaction = async (
     if (result.affectedRows === 0) {
       throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
     }
+
+  }
+
+  if (coupon.category === "Giveaway") {
+    const result = await runQuery(
+      connection,
+      `UPDATE coupon
+        SET usedCount = COALESCE(usedCount, 0) + 1
+      WHERE id = ? AND COALESCE(usedCount, 0) = 0`,
+      [coupon.id]
+    );
+    if (result.affectedRows === 0) {
+      throw new CouponError(MAX_USES_MESSAGE, "VOUCHER_LIMIT_REACHED");
+    }
   }
 
   return {
@@ -876,6 +897,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
       discount,
       deliveryCharge,
       isDeferredCardPayment,   // card chosen, but scheduled after the earliest possible date
+      generateQr
     } = processOrderData;
 
     const formatPaymentMethod = (method) => {
@@ -924,7 +946,7 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
           return;
         }
 
-        generateAndUploadQRCode(invNo)
+        (generateQr === false ? Promise.resolve(null) : generateAndUploadQRCode(invNo))
           .then(qrCodeUrl => {
             const formattedPaymentMethod = formatPaymentMethod(paymentMethod);
 
@@ -1018,7 +1040,64 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
     });
   });
 };
+// One ordersubcriptions row per recurring order
+exports.createOrderSubscriptionWithTransaction = (connection, { orderId, scheduleDates }) => {
+  const total = scheduleDates.length;
+  const last = scheduleDates[total - 1];
 
+  return runQuery(
+    connection,
+    `INSERT INTO ordersubcriptions
+       (orderId, lastSheduleDate, allSheduleDates, ordCount, remainOrdCount, grpStatus)
+     VALUES (?, ?, ?, ?, ?, 'Active')`,
+    [
+      orderId,
+      last,                         // 'YYYY-MM-DD' -> TIMESTAMP
+      JSON.stringify(scheduleDates),// ["2026-12-17","2026-12-24",...]
+      total,
+      Math.max(total - 1, 0),       // first order is already in processorders
+    ]
+  );
+};
+
+
+// Atomically claim one random unsent giveaway voucher (safe under concurrent orders)
+exports.claimRandomGiveawayVoucher = async () => {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rows = await runQuery(
+      collectionofficer,
+      `SELECT * FROM coupon
+        WHERE category = 'Giveaway'
+          AND COALESCE(usedCount, 0) = 0
+          AND COALESCE(isSended, 0) = 0
+          AND COALESCE(status, '') <> 'Disabled'
+          AND (endDate IS NULL OR endDate >= NOW())
+        ORDER BY RAND()
+        LIMIT 1`
+    );
+    if (!rows.length) return null;
+
+    const res = await runQuery(
+      collectionofficer,
+      `UPDATE coupon SET isSended = 1 WHERE id = ? AND COALESCE(isSended, 0) = 0`,
+      [rows[0].id]
+    );
+    if (res.affectedRows > 0) return rows[0]; // we own it
+  }
+  return null;
+};
+
+exports.releaseGiveawayVoucher = (couponId) =>
+  runQuery(collectionofficer, `UPDATE coupon SET isSended = 0 WHERE id = ?`, [couponId]);
+
+exports.getUserEmailInfo = async (userId) => {
+  const rows = await runQuery(
+    collectionofficer,
+    `SELECT firstName, lastName, email FROM marketplaceusers WHERE id = ? LIMIT 1`,
+    [userId]
+  );
+  return rows[0] || null;
+};
 
 exports.deductUserCreditWithTransaction = (connection, userId, creditPaid) => {
   return new Promise((resolve, reject) => {
@@ -1410,41 +1489,41 @@ exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
   return new Promise((resolve, reject) => {
 
     const sql = `
-    UPDATE processorders p
-    SET
-      p.total = COALESCE(
-                  (SELECT SUM(oai.normalPrice)
-                   FROM orderadditionalitems oai
-                   WHERE oai.proOrderId = p.id), 0
-                )
-                + COALESCE(
-                  (SELECT mp.productPrice + mp.packingFee + mp.serviceFee
-                   FROM orderpackage op
-                   JOIN marketplacepackages mp ON mp.id = op.packageId
-                   WHERE op.orderId = p.id
-                   LIMIT 1), 0
-                ),
+          UPDATE processorders p
+          SET
+            p.total = COALESCE(
+                        (SELECT SUM(oai.normalPrice)
+                        FROM orderadditionalitems oai
+                        WHERE oai.proOrderId = p.id), 0
+                      )
+                      + COALESCE(
+                        (SELECT mp.packageFee
+                        FROM orderpackage op
+                        JOIN marketplacepackages mp ON mp.id = op.packageId
+                        WHERE op.orderId = p.id
+                        LIMIT 1), 0
+                      ),
 
-      p.fullTotal = COALESCE(
-                      (SELECT SUM(oai.price)
-                       FROM orderadditionalitems oai
-                       WHERE oai.proOrderId = p.id), 0
-                    )
-                    + COALESCE(
-                      (SELECT mp.productPrice + mp.packingFee + mp.serviceFee
-                       FROM orderpackage op
-                       JOIN marketplacepackages mp ON mp.id = op.packageId
-                       WHERE op.orderId = p.id
-                       LIMIT 1), 0
-                    ),
+            p.fullTotal = COALESCE(
+                            (SELECT SUM(oai.price)
+                            FROM orderadditionalitems oai
+                            WHERE oai.proOrderId = p.id), 0
+                          )
+                          + COALESCE(
+                            (SELECT mp.packageFee
+                            FROM orderpackage op
+                            JOIN marketplacepackages mp ON mp.id = op.packageId
+                            WHERE op.orderId = p.id
+                            LIMIT 1), 0
+                          ),
 
-      p.discount = COALESCE(
-                     (SELECT SUM(oai.discount)
-                      FROM orderadditionalitems oai
-                      WHERE oai.proOrderId = p.id), 0
-                   )
-    WHERE p.id = ?;
-    `;
+            p.discount = COALESCE(
+                          (SELECT SUM(oai.discount)
+                            FROM orderadditionalitems oai
+                            WHERE oai.proOrderId = p.id), 0
+                        )
+          WHERE p.id = ?;
+        `;
     const values = [orderId];
 
     connection.query(sql, values, (err, results) => {
@@ -1457,4 +1536,51 @@ exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
       }
     });
   });
+};
+
+// Save a delivery address to the user's Saved Addresses, skipping duplicates
+exports.saveUserAddressIfNew = async (userId, buildingType, data) => {
+  const isApartment = buildingType === 'apartment';
+  const table = isApartment ? 'apartment' : 'house';
+  const clean = (v) => String(v ?? '').trim() || null;
+
+  // columns that decide whether it's the same address
+  const address = {
+    houseNo: clean(data.houseNo),
+    streetName: clean(data.streetName),
+    city: clean(data.city),
+    ...(isApartment && {
+      buildingNo: clean(data.buildingNo),
+      buildingName: clean(data.buildingName),
+      unitNo: clean(data.unitNo),
+      floorNo: clean(data.floorNo),
+    }),
+  };
+
+  // NULLIF treats '' and NULL in old rows as the same
+  const where = Object.keys(address).map(() => "NULLIF(??, '') <=> ?").join(' AND ');
+  const existing = await runQuery(
+    collectionofficer,
+    `SELECT id FROM ?? WHERE customerId = ? AND ${where} LIMIT 1`,
+    [table, userId, ...Object.entries(address).flat()]
+  );
+  if (existing.length) return false;
+
+  await runQuery(collectionofficer, 'INSERT INTO ?? SET ?', [
+    table,
+    {
+      customerId: userId,
+      saveAs: clean(data.saveAs),
+      billingTitle: clean(data.title),
+      billingName: clean(data.fullName),
+      billingPhoneCode1: clean(data.phoneCode1),
+      billingPhone1: clean(data.phone1),
+      billingPhoneCode2: clean(data.phoneCode2),
+      billingPhone2: clean(data.phone2),
+      longitude: data.longitude || null,
+      latitude: data.latitude || null,
+      ...address,
+    },
+  ]);
+  return true;
 };

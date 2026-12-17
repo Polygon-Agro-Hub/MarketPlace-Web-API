@@ -1331,6 +1331,25 @@ const formatDayMonthLong = (dateStr) => {
   return `${ordinal(d.getUTCDate())} ${month}`;
 };
 
+// Returns a new Date that is `days` earlier than `date`
+const subtractDays = (date, days) => {
+  if (date instanceof Date) {
+    const d = new Date(date);
+    d.setUTCDate(d.getUTCDate() - days);
+    return d;
+  }
+
+  // "YYYY-MM-DD" string in, "YYYY-MM-DD" string out
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(date));
+  if (m) {
+    const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    d.setUTCDate(d.getUTCDate() - days);
+    return d.toISOString().slice(0, 10);
+  }
+
+  return date; // unknown format: leave unchanged rather than produce Invalid Date
+};
+
 exports.getCheckoutScheduleInfo = async (req, res) => {
   try {
     const { userId, buyerType } = req.user;
@@ -1382,7 +1401,7 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
       note += ` Packages starting on the ${formatDayMonthLong(startLimit.startDate)} can be ordered from the ${formatShortOrdinal(minDeliveryDate)}.`;
     }
     if (endLimit && isSchedulable) {
-      note += ` Packages expiring on the ${formatDayMonthLong(endLimit.endDate)} can be ordered between the ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
+      note += ` Packages expiring on the ${formatDayMonthLong(subtractDays(endLimit.endDate, 2))} can be ordered between the ${formatShortOrdinal(minDeliveryDate)} - ${formatDayMonthLong(lastOrderDate)}.`;
     }
 
     let rangeText;
@@ -1424,6 +1443,42 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
       status: false,
       error: "An error occurred while retrieving checkout schedule info",
       details: err.message,
+    });
+  }
+};
+
+exports.validateCartItems = async (req, res) => {
+  try {
+    const { userId } = req.user;
+
+    const carts = await ProductDao.getUserCartIdDao(userId);
+    const cartId = carts[0]?.id;
+
+    // No cart means nothing is disabled; the page's own empty-cart handling applies
+    if (!cartId) {
+      return res.status(200).json({
+        status: true,
+        hasUnavailableItems: false,
+        data: { packages: [], products: [] },
+      });
+    }
+
+    const { packages, products } = await ProductDao.getCartDisabledItemsDao(cartId);
+    const hasUnavailableItems = packages.length > 0 || products.length > 0;
+
+    return res.status(200).json({
+      status: true,
+      hasUnavailableItems,
+      message: hasUnavailableItems
+        ? "Some items in your cart are no longer available."
+        : "All cart items are available.",
+      data: { packages, products },
+    });
+  } catch (err) {
+    console.error("Error validating cart items:", err);
+    return res.status(500).json({
+      status: false,
+      message: "Failed to validate cart items",
     });
   }
 };

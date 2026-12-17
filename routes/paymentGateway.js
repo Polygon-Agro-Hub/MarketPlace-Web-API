@@ -31,8 +31,13 @@ router.get(
   PGep.getOrderStatus
 );
 
+// 4. Saved card
 router.get("/card", authMiddleware, PGep.getSavedCard);
 router.post("/card/add", authMiddleware, PGep.addCard);
 router.delete("/card", authMiddleware, PGep.removeCard);
+
+// 5. Polygon Wallet (NEW)
+router.get("/wallet", authMiddleware, PGep.getWallet);
+router.post("/wallet/clear", authMiddleware, PGep.clearNegativeBalance);
 
 module.exports = router;

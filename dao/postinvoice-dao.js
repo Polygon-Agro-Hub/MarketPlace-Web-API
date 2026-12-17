@@ -73,10 +73,19 @@ exports.getFamilyPackItemsDAO = (orderId) => {
         op.qty,
         mp.id AS packageId,
         mp.displayName AS name,
-        mp.packingFee,
-        mp.serviceFee,
         op.reviewValue,
-        (mp.productPrice + mp.packingFee + mp.serviceFee) AS amount
+        COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS amount
       FROM orderpackage op
       JOIN marketplacepackages mp ON op.packageId = mp.id
       WHERE op.orderId = ?
@@ -136,6 +145,7 @@ exports.getBillingDetailsDAO = (orderId) => {
         o.phone1,
         o.buildingType,
         po.couponValue,
+        po.curDlvrCharge AS deliveryFee,
         COALESCE(oh.houseNo, oa.houseNo) AS houseNo,
         COALESCE(oh.streetName, oa.streetName) AS street,
         COALESCE(oh.city, oa.city) AS city
@@ -171,19 +181,21 @@ exports.getPickupCenterDetailsDAO = (centerId) => {
   });
 };
 
-exports.getDeliveryChargeByCityDAO = (city) => {
+// Replaces getDeliveryChargeByCityDAO.
+// The charge is read from the order itself (processorders.curDlvrCharge),
+// not from the deliverycharge table, so later city rate changes don't affect it.
+exports.getOrderDeliveryChargeDAO = (processOrderId) => {
   return new Promise((resolve, reject) => {
     const sql = `
-      SELECT 
+      SELECT
         id,
-        city,
-        charge
-      FROM deliverycharge
-      WHERE city = ?
+        curDlvrCharge AS charge
+      FROM processorders
+      WHERE id = ?
       LIMIT 1
     `;
 
-    collectionofficer.query(sql, [city], (err, results) => {
+    collectionofficer.query(sql, [processOrderId], (err, results) => {
       if (err) {
         return reject(err);
       }
