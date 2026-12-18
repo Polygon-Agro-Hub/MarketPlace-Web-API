@@ -2876,6 +2876,8 @@ const getConfirmationStatusDao = async (processOrderId, userId) => {
   return rows.length ? { isConfirmed: Number(rows[0].isConfirmed) === 1, invoiceNumber: rows[0].invNo } : null;
 };
 
+const CUSTOMER_CANCEL_NOTE = "The customer voluntarily cancelled the order.";
+
 const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   const conn = await collectionofficer.promise().getConnection();
   try {
@@ -2943,6 +2945,13 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+
+    if (Number(po.isPaid) === 1) {
+      await conn.query(
+        `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
+        [processOrderId, creditRefund, CUSTOMER_CANCEL_NOTE]
+      );
+    }
 
     await conn.commit();
 
