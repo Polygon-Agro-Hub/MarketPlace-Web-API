@@ -1969,6 +1969,9 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     ...(creditPaid > 0 && { creditApplied: creditPaid }),
     ...(isCard && !fullyCoveredByCredit && { chargeAmount: amountDue }),
     ...(refundAmount > 0 && { refundAmount }),
+    ...(order.ordType === "Regular" && isPaid && toNum(order.originalAmount) > 0 && {
+      cancelRefundAmount: round2(toNum(order.originalAmount)),
+    }),
   };
 
   return {
@@ -2194,6 +2197,9 @@ const insertSubscriptionDeliveryProcessOrder = async (
 
   if (!isSubscription) {
     try {
+      // Later recurring delivery (confirm or cancel): not paid yet -> isPaid / amount /
+      // creditPaid / moneyPaid = 0, no coupon (the 1st order's coupon doesn't apply here).
+      // total / fullTotal / discount are calculated next (same as confirm).
       const [result] = await conn.query(
         `
           INSERT INTO processorders (
@@ -2764,6 +2770,22 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
         [processOrderId, template.id]
       );
 
+      // total / fullTotal / discount of the new row from its packages + items + delivery charge,
+      // no coupon. Same calculation for confirm and cancel, so a cancelled delivery keeps
+      // the same totals a confirmed one would get.
+      const [[orderRow]] = await conn.query(
+        `SELECT delivaryMethod FROM orders WHERE id = ?`,
+        [orderId]
+      );
+      await saveUpdatedOrderPrices(conn, processOrderId, {
+        orderId,
+        delivaryMethod: orderRow?.delivaryMethod,
+        isCoupon: 0,
+        couponType: null,
+        couponValue: 0,
+        deliveryCharge: template.deliveryCharge,
+      });
+
       // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
       await conn.query(
         `UPDATE ordersubcriptions
@@ -2862,6 +2884,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     const [rows] = await conn.query(
       `SELECT po.id, po.status, po.paymentMethod, po.creditPaid,
               COALESCE(po.moneyPaid, 0) AS moneyPaid,
+              COALESCE(po.amount, 0) AS amount,
               COALESCE(po.isConfirmed, 0) AS isConfirmed,
               COALESCE(po.isPaid, 0) AS isPaid,
               o.id AS orderId, o.ordType, o.sheduleType
@@ -2906,18 +2929,9 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     const isCard = (po.paymentMethod || "").toLowerCase() === "card";
-    const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
-
-    if (isRecurringOrder && Number(po.isPaid) === 1 && round2(toNum(po.creditPaid)) <= 0) {
-      await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
-      await conn.commit();
-      return { status: "Cancelled", creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
-    }
-    const isUnpaidRecurringOrder = isRecurringOrder && Number(po.isPaid) !== 1;
-
-    const creditRefund = round2(toNum(po.creditPaid));
-
-    const isFullyCreditOrder = creditRefund > 0 && toNum(po.moneyPaid) <= 0;
+    const creditRefund = Number(po.isPaid) === 1
+      ? round2(toNum(po.amount))
+      : round2(toNum(po.creditPaid));
 
     if (creditRefund > 0) {
       await conn.query(
@@ -2928,14 +2942,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       );
     }
 
-    await conn.query(
-      isUnpaidRecurringOrder
-        ? `UPDATE processorders SET status = 'Cancelled', isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0 WHERE id = ?`
-        : isFullyCreditOrder
-          ? `UPDATE processorders SET status = 'Cancelled', creditPaid = 0, isPaid = 0, amount = 0 WHERE id = ?`
-          : `UPDATE processorders SET status = 'Cancelled', creditPaid = 0 WHERE id = ?`,
-      [processOrderId]
-    );
+    await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
 
     await conn.commit();
 
