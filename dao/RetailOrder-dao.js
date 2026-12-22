@@ -179,10 +179,11 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         o.ordType AS ordType,
         o.validityPeriod AS validityPeriod,
         (
-          SELECT SUM(mp.productPrice)
-          FROM orderpackage op
-          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE op.orderId = po.id
+          SELECT os.packPrice
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
         ) AS packFee,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
