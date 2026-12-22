@@ -7,6 +7,7 @@ exports.getInvoiceDetailsDAO = (processOrderId) => {
         o.id AS orderId,
         o.centerId,
         o.orderApp,
+         o.ordType AS ordType,
         o.delivaryMethod AS deliveryMethod,
         po.discount AS orderDiscount,
         o.createdAt AS invoiceDate,
