@@ -2821,6 +2821,10 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       [subscription.id]
     );
 
+    if (!confirmed) {
+      await insertCancelTransaction(conn, processOrderId, subscription.packPrice);
+    }
+
     console.log("[Order Confirmation] Subscription delivery saved:", {
       orderId,
       sheduleDate,
@@ -2878,6 +2882,12 @@ const getConfirmationStatusDao = async (processOrderId, userId) => {
 
 const CUSTOMER_CANCEL_NOTE = "The customer voluntarily cancelled the order.";
 
+const insertCancelTransaction = (conn, processOrderId, amount) =>
+  conn.query(
+    `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
+    [processOrderId, round2(toNum(amount)), CUSTOMER_CANCEL_NOTE]
+  );
+
 const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   const conn = await collectionofficer.promise().getConnection();
   try {
@@ -2916,6 +2926,9 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
 
     if (po.ordType === "Subscription") {
       await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+      if (Number(po.isPaid) === 1) {
+        await insertCancelTransaction(conn, processOrderId, po.amount);
+      }
       if (!(await isFirstProcessOrderOfOrder(conn, po.orderId, processOrderId))) {
         await conn.query(
           `UPDATE ordersubcriptions
@@ -2947,10 +2960,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
 
     if (Number(po.isPaid) === 1) {
-      await conn.query(
-        `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
-        [processOrderId, creditRefund, CUSTOMER_CANCEL_NOTE]
-      );
+      await insertCancelTransaction(conn, processOrderId, creditRefund);
     }
 
     await conn.commit();
