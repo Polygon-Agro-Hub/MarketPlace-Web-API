@@ -3109,35 +3109,43 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const cancelSubscriptionByOrderId = async ({ orderId, userId, cancelFee }) => {
-  const db = collectionofficer.promise();
+const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the paused and cancelled orders.";
 
-  const [result] = await db.query(
-    `UPDATE ordersubcriptions os
-       JOIN orders o ON o.id = os.orderId
-        SET os.grpStatus = 'Cancelled',
-            os.cancelFee = ?
-      WHERE os.orderId = ?
-        AND o.userId = ?
-        AND COALESCE(os.grpStatus, 'Active') IN ('Active', 'Paused')`,
-    [toNum(cancelFee), orderId, userId]
-  );
+const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
+  withTransaction(async (conn) => {
+    const [[sub]] = await conn.query(
+      `SELECT os.id, os.grpStatus, COALESCE(os.usedallocated, 0) AS usedallocated
+         FROM ordersubcriptions os
+         JOIN orders o ON o.id = os.orderId
+        WHERE os.orderId = ? AND o.userId = ?
+        LIMIT 1
+        FOR UPDATE`,
+      [orderId, userId]
+    );
 
-  if (result.affectedRows > 0) return result;
+    if (!sub) throw codedError("NOT_FOUND", "Subscription not found");
+    if (!["Active", "Paused"].includes(sub.grpStatus || "Active")) {
+      throw codedError("NOT_CANCELLABLE", `Subscription is already ${sub.grpStatus}`);
+    }
 
-  // Nothing updated: find out why
-  const [[sub]] = await db.query(
-    `SELECT os.grpStatus
-       FROM ordersubcriptions os
-       JOIN orders o ON o.id = os.orderId
-      WHERE os.orderId = ? AND o.userId = ?
-      LIMIT 1`,
-    [orderId, userId]
-  );
+    const fee = round2(toNum(cancelFee));
 
-  if (!sub) throw codedError("NOT_FOUND", "Subscription not found");
-  throw codedError("NOT_CANCELLABLE", `Subscription is already ${sub.grpStatus}`);
-};
+    const [result] = await conn.query(
+      `UPDATE ordersubcriptions
+          SET grpStatus = 'Cancelled',
+              cancelFee = ?,
+              usedallocated = GREATEST(COALESCE(usedallocated, 0) - ?, 0)
+        WHERE id = ?`,
+      [fee, fee, sub.id]
+    );
+
+    await conn.query(
+      `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, fee]
+    );
+
+    return result;
+  });
 
 // Export the DAO
 module.exports = {
