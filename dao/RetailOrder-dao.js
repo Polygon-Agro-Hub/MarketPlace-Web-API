@@ -3121,7 +3121,7 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the paused and cancelled orders.";
+const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the returned, paused and cancelled orders.";
 
 const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
   withTransaction(async (conn) => {
@@ -3141,19 +3141,27 @@ const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
     }
 
     const fee = round2(toNum(cancelFee));
+    const transactionAmount = toNum(sub.usedallocated) - fee;
 
     const [result] = await conn.query(
       `UPDATE ordersubcriptions
           SET grpStatus = 'Cancelled',
               cancelFee = ?,
-              usedallocated = GREATEST(COALESCE(usedallocated, 0) - ?, 0)
+              usedallocated = 0
         WHERE id = ?`,
-      [fee, fee, sub.id]
+      [fee, sub.id]
     );
 
     await conn.query(
       `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
-      [orderId, SUBSCRIPTION_CANCEL_NOTE, fee]
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount ]
+    );
+
+    await conn.query(
+      `UPDATE marketplaceusers m
+       SET m.creditBalance = m.creditBalance + ?
+       WHERE m.id = ?`,
+      [transactionAmount, userId]
     );
 
     return result;
