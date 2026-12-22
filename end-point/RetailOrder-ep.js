@@ -92,7 +92,7 @@ exports.getRecurringOrderDetails = async (req, res) => {
       result.header.orderId,
     );
 
-    const nextOrderDate = await RetailOrderDao.getNextOrderDateDao(result.header.orderId);
+    const pauseSummary = await RetailOrderDao.getPauseSummaryDao(result.header.orderId);
 
     return res.status(200).json({
       status: true,
@@ -100,7 +100,7 @@ exports.getRecurringOrderDetails = async (req, res) => {
       recurringOrder: {
         ...result.header,
         hasPausedDates: pausedFlag,
-        nextOrderDate,
+        ...pauseSummary,
       },
       orders: previousOrders,
     });
@@ -1058,40 +1058,36 @@ exports.pauseOrderDates = async (req, res) => {
 };
 
 exports.cancelSubscription = async (req, res) => {
-  const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
-  console.log("Endpoint hit:", fullUrl);
-
   try {
     const { userId } = req.user;
     const { orderId } = req.body;
-    const cancelFee = 2000.00;
-
-    console.log("Received cancel request:", { userId, orderId, cancelFee });
+    const cancelFee = 2000.0;
 
     if (!orderId) {
-      return res.status(400).json({
-        status: false,
-        message: "orderId is required.",
-      });
+      return res.status(400).json({ status: false, message: "orderId is required." });
     }
 
     const result = await RetailOrderDao.cancelSubscriptionByOrderId({
       orderId,
+      userId,
       cancelFee,
     });
 
-    console.log("Cancel result:", result);
-
-    res.status(200).json({
+    return res.status(200).json({
       status: true,
       message: "Subscription cancelled successfully.",
       data: result,
     });
   } catch (err) {
+    const httpStatus = { NOT_FOUND: 404, NOT_CANCELLABLE: 409 }[err.code];
+    if (httpStatus) {
+      return res.status(httpStatus).json({ status: false, message: err.message });
+    }
+
     console.error("Error cancelling subscription:", err);
-    res.status(500).json({
+    return res.status(500).json({
       status: false,
-      error: "An error occurred while cancelling the subscription.",
+      message: "An error occurred while cancelling the subscription.",
     });
   }
 };

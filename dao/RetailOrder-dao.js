@@ -174,29 +174,40 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         po.sheduleDate AS scheduleDate,
         po.createdAt AS createdAt,
         o.sheduleTime AS scheduleTime,
-          o.selectedDays AS selectedDays,
+        o.selectedDays AS selectedDays,
         o.delivaryMethod AS delivaryMethod,
         o.ordType AS ordType,
+        o.validityPeriod AS validityPeriod,
+        (
+          SELECT SUM(mp.productPrice)
+          FROM orderpackage op
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE op.orderId = po.id
+        ) AS packFee,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.deliveryCharge AS deliveryCharge,
+        po.curDlvrCharge AS curDlvrCharge,
+        po.isCoupon AS isCoupon,
+        po.couponType AS couponType,
         po.invNo AS invoiceNo,
         po.isFinalized AS isFinalized,
         po.status AS processStatus,
         po.deliveredTime AS deliveredTime,
-         o.sheduleType AS scheduleType,
-         (
-           SELECT os.grpStatus
-           FROM ordersubcriptions os
-           WHERE os.orderId = o.id
-           ORDER BY os.id DESC
-           LIMIT 1
-         ) AS recurringStatus,
-                  (
-           SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
-           FROM orderpackage op
-           INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-           WHERE op.orderId = po.id
-         ) AS recurringPackageNames,
+        o.sheduleType AS scheduleType,
+        (
+          SELECT os.grpStatus
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
+        ) AS recurringStatus,
+        (
+          SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+          FROM orderpackage op
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE op.orderId = po.id
+        ) AS recurringPackageNames,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -311,10 +322,22 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
                 ordType: order.ordType || null,
+                // Plan length in weeks, and the price of the packs on this order
+                validityPeriod: order.validityPeriod != null ? Number(order.validityPeriod) : null,
+                packFee: order.packFee != null ? Number(order.packFee) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
+                // Lets the web show the same total as the order details:
+                // delivered orders use curDlvrCharge instead of deliveryCharge
+                deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
+                curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
+                isFreeDeliveryCoupon:
+                  !!order.isCoupon &&
+                  ['free delivery', 'free delivary'].includes(
+                    String(order.couponType || '').trim().toLowerCase()
+                  ),
                 createdAt: order.createdAt || 'N/A',
                 grpStatus: order.recurringStatus || null,
                 recurringStatus: order.recurringStatus || null,
@@ -1073,8 +1096,18 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        mp.packageFee AS productPrice,
-        mp.packageFee AS productPrice,
+        COALESCE(
+                (
+                    SELECT os1.packPrice
+                    FROM processorders p1
+                    JOIN orders o1          ON o1.id = p1.orderId
+                    JOIN ordersubcriptions os1 ON os1.orderId = o1.id
+                    WHERE p1.id = op.orderId
+                    ORDER BY os1.id DESC
+                    LIMIT 1
+                ),
+                mp.packageFee
+            ) * op.qty AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1191,6 +1224,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
       SELECT 
         o.id AS actualOrderId,
         o.centerId,
+        o.ordType AS ordType,
         o.delivaryMethod AS deliveryMethod,
         po.discount AS orderDiscount,
         o.createdAt AS invoiceDate,
@@ -1419,6 +1453,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
 
         const invoiceData = {
           invoiceNumber: invoice.invoiceNumber || `INV-${new Date(invoice.invoiceDate).getFullYear()}-${String(processOrderId).padStart(3, '0')}`,
+           ordType: invoice.ordType || null,
           invoiceDate: invoice.invoiceDate || 'N/A',
           scheduledDate: invoice.scheduledDate || 'N/A',
           deliveryMethod: formattedDeliveryMethod,
@@ -1946,6 +1981,9 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     ...(creditPaid > 0 && { creditApplied: creditPaid }),
     ...(isCard && !fullyCoveredByCredit && { chargeAmount: amountDue }),
     ...(refundAmount > 0 && { refundAmount }),
+    ...(order.ordType === "Regular" && isPaid && toNum(order.originalAmount) > 0 && {
+      cancelRefundAmount: round2(toNum(order.originalAmount)),
+    }),
   };
 
   return {
@@ -2171,6 +2209,9 @@ const insertSubscriptionDeliveryProcessOrder = async (
 
   if (!isSubscription) {
     try {
+      // Later recurring delivery (confirm or cancel): not paid yet -> isPaid / amount /
+      // creditPaid / moneyPaid = 0, no coupon (the 1st order's coupon doesn't apply here).
+      // total / fullTotal / discount are calculated next (same as confirm).
       const [result] = await conn.query(
         `
           INSERT INTO processorders (
@@ -2741,6 +2782,22 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
         [processOrderId, template.id]
       );
 
+      // total / fullTotal / discount of the new row from its packages + items + delivery charge,
+      // no coupon. Same calculation for confirm and cancel, so a cancelled delivery keeps
+      // the same totals a confirmed one would get.
+      const [[orderRow]] = await conn.query(
+        `SELECT delivaryMethod FROM orders WHERE id = ?`,
+        [orderId]
+      );
+      await saveUpdatedOrderPrices(conn, processOrderId, {
+        orderId,
+        delivaryMethod: orderRow?.delivaryMethod,
+        isCoupon: 0,
+        couponType: null,
+        couponValue: 0,
+        deliveryCharge: template.deliveryCharge,
+      });
+
       // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
       await conn.query(
         `UPDATE ordersubcriptions
@@ -2831,6 +2888,8 @@ const getConfirmationStatusDao = async (processOrderId, userId) => {
   return rows.length ? { isConfirmed: Number(rows[0].isConfirmed) === 1, invoiceNumber: rows[0].invNo } : null;
 };
 
+const CUSTOMER_CANCEL_NOTE = "The customer voluntarily cancelled the order.";
+
 const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   const conn = await collectionofficer.promise().getConnection();
   try {
@@ -2839,6 +2898,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     const [rows] = await conn.query(
       `SELECT po.id, po.status, po.paymentMethod, po.creditPaid,
               COALESCE(po.moneyPaid, 0) AS moneyPaid,
+              COALESCE(po.amount, 0) AS amount,
               COALESCE(po.isConfirmed, 0) AS isConfirmed,
               COALESCE(po.isPaid, 0) AS isPaid,
               o.id AS orderId, o.ordType, o.sheduleType
@@ -2883,18 +2943,9 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     const isCard = (po.paymentMethod || "").toLowerCase() === "card";
-    const isRecurringOrder = getPopupOrderType(po.ordType, po.sheduleType) === "Recurring";
-
-    if (isRecurringOrder && Number(po.isPaid) === 1 && round2(toNum(po.creditPaid)) <= 0) {
-      await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
-      await conn.commit();
-      return { status: "Cancelled", creditRefunded: 0, cancelType: isCard ? "CARD" : "CASH" };
-    }
-    const isUnpaidRecurringOrder = isRecurringOrder && Number(po.isPaid) !== 1;
-
-    const creditRefund = round2(toNum(po.creditPaid));
-
-    const isFullyCreditOrder = creditRefund > 0 && toNum(po.moneyPaid) <= 0;
+    const creditRefund = Number(po.isPaid) === 1
+      ? round2(toNum(po.amount))
+      : round2(toNum(po.creditPaid));
 
     if (creditRefund > 0) {
       await conn.query(
@@ -2905,14 +2956,14 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       );
     }
 
-    await conn.query(
-      isUnpaidRecurringOrder
-        ? `UPDATE processorders SET status = 'Cancelled', isPaid = 0, amount = 0, creditPaid = 0, moneyPaid = 0 WHERE id = ?`
-        : isFullyCreditOrder
-          ? `UPDATE processorders SET status = 'Cancelled', creditPaid = 0, isPaid = 0, amount = 0 WHERE id = ?`
-          : `UPDATE processorders SET status = 'Cancelled', creditPaid = 0 WHERE id = ?`,
-      [processOrderId]
-    );
+    await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+
+    if (Number(po.isPaid) === 1) {
+      await conn.query(
+        `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
+        [processOrderId, creditRefund, CUSTOMER_CANCEL_NOTE]
+      );
+    }
 
     await conn.commit();
 
@@ -2960,13 +3011,14 @@ const getUpcomingDates = (raw, lastDate, minGap = PAUSE_MIN_GAP_DAYS) => {
     .sort();
 };
 
-const getNextOrderDateDao = async (orderId) => {
+const getPauseSummaryDao = async (orderId) => {
   const db = collectionofficer.promise();
+
   const [[sub]] = await db.query(
     "SELECT allSheduleDates, lastSheduleDate FROM ordersubcriptions WHERE orderId = ? LIMIT 1",
     [orderId]
   );
-  if (!sub) return null;
+  if (!sub) return { nextOrderDate: null, pausedUntilEnd: false };
 
   const [paused] = await db.query(
     "SELECT DATE_FORMAT(pauseDate, '%Y-%m-%d') AS d FROM orderpauseddates WHERE orderId = ?",
@@ -2974,9 +3026,20 @@ const getNextOrderDateDao = async (orderId) => {
   );
   const pausedSet = new Set(paused.map((p) => p.d));
 
-  // at least 3 days away, so the "confirm by" date hasn't passed
-  return getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-    .find((d) => !pausedSet.has(d)) || null;
+  // mysql2 returns JSON columns already parsed; the string check is a fallback
+  const allDates =
+    typeof sub.allSheduleDates === "string"
+      ? JSON.parse(sub.allSheduleDates)
+      : sub.allSheduleDates || [];
+  const finalDate = allDates.map(toColomboYMD).sort().pop();
+  const pausedUntilEnd = !!finalDate && pausedSet.has(finalDate);
+
+  const nextOrderDate = pausedUntilEnd
+    ? null
+    : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
+        .find((d) => !pausedSet.has(d)) || null;
+
+  return { nextOrderDate, pausedUntilEnd };
 };
 
 const getPausableDatesDao = async (userId, subscriptionId) => {
@@ -3058,31 +3121,43 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const cancelSubscriptionByOrderId = ({ orderId, cancelFee = 200.00 }) => {
-  return new Promise((resolve, reject) => {
-    if (!orderId) {
-      return reject("orderId is required");
+const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the paused and cancelled orders.";
+
+const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
+  withTransaction(async (conn) => {
+    const [[sub]] = await conn.query(
+      `SELECT os.id, os.grpStatus, COALESCE(os.usedallocated, 0) AS usedallocated
+         FROM ordersubcriptions os
+         JOIN orders o ON o.id = os.orderId
+        WHERE os.orderId = ? AND o.userId = ?
+        LIMIT 1
+        FOR UPDATE`,
+      [orderId, userId]
+    );
+
+    if (!sub) throw codedError("NOT_FOUND", "Subscription not found");
+    if (!["Active", "Paused"].includes(sub.grpStatus || "Active")) {
+      throw codedError("NOT_CANCELLABLE", `Subscription is already ${sub.grpStatus}`);
     }
 
-    const sql = `
-      UPDATE ordersubcriptions
-      SET grpStatus = 'Cancelled',
-          cancelFee = ?
-      WHERE orderId = ?
-        AND grpStatus = 'Active'
-    `;
+    const fee = round2(toNum(cancelFee));
 
-    collectionofficer.query(sql, [toNum(cancelFee), orderId], (err, result) => {
-      if (err) return reject(err);
+    const [result] = await conn.query(
+      `UPDATE ordersubcriptions
+          SET grpStatus = 'Cancelled',
+              cancelFee = ?,
+              usedallocated = GREATEST(COALESCE(usedallocated, 0) - ?, 0)
+        WHERE id = ?`,
+      [fee, fee, sub.id]
+    );
 
-      if (result.affectedRows === 0) {
-        return reject(`No active subscription found for orderId: ${orderId}`);
-      }
+    await conn.query(
+      `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, fee]
+    );
 
-      resolve(result);
-    });
+    return result;
   });
-};
 
 // Export the DAO
 module.exports = {
@@ -3118,5 +3193,5 @@ module.exports = {
    hasPausedDates,
    cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
-  getNextOrderDateDao
+  getPauseSummaryDao
 };

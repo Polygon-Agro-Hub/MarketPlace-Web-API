@@ -38,6 +38,6 @@ router.delete("/card", authMiddleware, PGep.removeCard);
 
 // 5. Polygon Wallet (NEW)
 router.get("/wallet", authMiddleware, PGep.getWallet);
-router.post("/wallet/clear", authMiddleware, PGep.clearNegativeBalance);
+router.post("/wallet/recharge", authMiddleware, PGep.rechargeWallet);
 
 module.exports = router;
