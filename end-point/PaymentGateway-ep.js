@@ -741,234 +741,261 @@ exports.initiatePayment = async (req, res) => {
   }
 };
 
+/* ───────────── Webhook helpers ───────────── */
+
+// Every handler returns { statusCode, body, retry }.
+// retry: true releases the dedupe mark so the gateway can deliver the event again.
+const reply = (body = { received: true }, statusCode = 200) => ({ statusCode, body });
+const replyRetry = (error, statusCode = 500) => ({ statusCode, body: { error }, retry: true });
+
+const NON_RETRYABLE_ORDER_ERRORS = [
+  "Insufficient credit balance",
+  "Cart snapshot is empty. Cannot create order.",
+  "No schedule dates in checkout payload.",
+];
+
+const isFailureEvent = (event) =>
+  event.eventType === "payment.failed" || event.eventType === "checkout.expired";
+
+const toFailureStatus = (event) =>
+  event.eventType === "checkout.expired" ? "EXPIRED" : "FAILED";
+
+const hasPrefix = (reference, prefix) =>
+  typeof reference === "string" && reference.startsWith(prefix);
+
+const verifyWebhook = (req) => {
+  const signatureHeader = req.headers["payments-signature"];
+  const rawBody = req.rawBody || req.body;
+
+  console.log("[PG Webhook] Request received:", {
+    method: req.method,
+    path: req.originalUrl,
+    hasSignature: Boolean(signatureHeader),
+    rawBodyType: Buffer.isBuffer(rawBody) ? "Buffer" : typeof rawBody,
+    rawBodyLength:
+      Buffer.isBuffer(rawBody) || typeof rawBody === "string" ? rawBody.length : undefined,
+  });
+
+  const strategy = paymentGatewayFactory.getGateway("payments_lk");
+  return {
+    strategy,
+    verification: strategy.verifyAndConstructWebhook(signatureHeader, rawBody),
+  };
+};
+
+const isCardEvent = (rawEvent) => hasPrefix(rawEvent?.type, "card.");
+
+// card.saved / card.save_failed. Cards live in Payments.lk, so nothing is stored.
+const handleCardEvent = async ({ type, data }) => {
+  if (type === "card.saved") {
+    try {
+      await replaceOldCards(data?.customerEmail, data?.id);
+    } catch (e) {
+      console.error("[Card] could not delete old card:", e.message);
+      return reply({ error: "Failed to replace old card" }, 500); // gateway retries
+    }
+  }
+
+  if (type === "card.save_failed") {
+    console.warn("[Card] card.save_failed", data?.id);
+    if (hasPrefix(String(data?.reference || ""), "CARDSAVE_") && data?.id) {
+      void refundVerification(data.id, "Card could not be saved: verification payment refunded");
+    }
+  }
+
+  return reply();
+};
+
+// CARDSAVE_: card verification payment, no order session
+const handleCardVerification = (event) => {
+  if (event.isPaid && event.paymentId) {
+    void reconcileVerification(event.paymentId, event.reference); // don't block the webhook
+  }
+  return reply();
+};
+
+// CREDIT_: clearing a negative Polygon Wallet balance
+const handleCreditPayment = async (event, creditPayment) => {
+  if (!event.isPaid) {
+    if (isFailureEvent(event)) {
+      await WalletDao.markStatus(event.reference, toFailureStatus(event));
+    }
+    return reply();
+  }
+
+  if (
+    typeof event.amount !== "number" ||
+    Math.abs(event.amount - creditPayment.amount) > 0.01
+  ) {
+    console.error("[Credit Payment] Gateway amount mismatch:", {
+      reference: event.reference,
+      expected: creditPayment.amount,
+      received: event.amount,
+    });
+    return replyRetry("Payment amount mismatch", 400);
+  }
+
+  try {
+    await WalletDao.settleClear({
+      reference: event.reference,
+      userId: creditPayment.userId,
+      paymentId: event.paymentId,
+      paidAmount: event.amount,
+    });
+    console.log(`[Credit Payment] User ${creditPayment.userId} negative balance cleared`);
+    return reply();
+  } catch (err) {
+    if (["AMOUNT_MISMATCH", "NOT_FOUND", "USER_MISMATCH"].includes(err.code)) {
+      console.error(
+        `[Credit Payment] MANUAL REVIEW ${event.reference} (${err.code}): ${err.message}`
+      );
+      return reply({ received: true, needsReview: true });
+    }
+    console.error("[Credit Payment] Failed to clear credit balance:", err);
+    return replyRetry("Failed to update credit balance");
+  }
+};
+
+// CNF_: paying to confirm an existing order
+const handleOrderConfirmation = async (event) => {
+  if (!event.isPaid) {
+    console.log(`[PG Webhook] ${event.eventType} for ${event.reference} - order eka confirm wenne na`);
+    return reply();
+  }
+
+  try {
+    const result = await RetailOrderDao.handleConfirmationPaymentSuccess({
+      reference: event.reference,
+      transactionId: event.paymentId,
+      amountPaid: event.amount ?? null,
+    });
+    console.log("[PG Webhook] Order confirmation DB update completed:", {
+      reference: event.reference,
+      result,
+    });
+    return reply();
+  } catch (err) {
+    if (["AMOUNT_MISMATCH", "INSUFFICIENT_CREDIT", "NOT_FOUND"].includes(err.code)) {
+      console.error(
+        `[PG Webhook] MANUAL REVIEW: paid but could not confirm ${event.reference} (${err.code}): ${err.message}`
+      );
+      return reply({ received: true, needsReview: true });
+    }
+    console.error(`[PG Webhook] Failed to confirm order for ${event.reference}:`, err);
+    return replyRetry("Failed to confirm order in database");
+  }
+};
+
+const handleFinaliseError = async (reference, err) => {
+  const isNonRetryable =
+    NON_RETRYABLE_ORDER_ERRORS.includes(err.message) ||
+    (err.message || "").startsWith("Marketplace item with ID");
+
+  if (isNonRetryable) {
+    console.error(
+      `[PG Webhook] MANUAL REVIEW / REFUND: paid but could not place order for ${reference}: ${err.message}`
+    );
+    await PGdao.updatePendingCheckoutStatus(reference, "NEEDS_REVIEW");
+    return reply({ received: true, needsReview: true });
+  }
+
+  console.error(`[PG Webhook] Failed to finalise order for ${reference}:`, err);
+  try {
+    await PGdao.updatePendingCheckoutStatus(reference, "PENDING");
+  } catch (e) { }
+  return replyRetry("Failed to finalise order in database");
+};
+
+// ORD_: a successful cart checkout
+const handleOrderPaid = async (event) => {
+  const { reference, paymentId } = event;
+  console.log(`[PG Webhook] Payment succeeded for reference ${reference}! Finalising order...`);
+
+  const pendingSession = await PGdao.getPendingCheckout(reference);
+  if (!pendingSession) {
+    console.warn(`[PG Webhook] No pending checkout session found for reference ${reference}`);
+    return reply({ received: true, note: "Session reference not found" });
+  }
+
+  if (pendingSession.status === "COMPLETED") {
+    console.log(`[PG Webhook] Order already fulfilled for reference ${reference}`);
+    return reply({ received: true, alreadyFulfilled: true });
+  }
+
+  // Atomically claim the session so the status fallback can't finalise it too
+  if (!(await PGdao.claimPendingCheckout(reference))) {
+    console.log(`[PG Webhook] Reference ${reference} is already being fulfilled elsewhere, skipping`);
+    return reply({ received: true, alreadyProcessing: true });
+  }
+
+  try {
+    const { orderId } = await fulfillPaidCheckout(pendingSession, paymentId);
+    await PGdao.updatePendingCheckoutStatus(reference, "COMPLETED", orderId);
+    console.log(`[PG Webhook] Order #${orderId} successfully finalised via webhook!`);
+    return reply();
+  } catch (err) {
+    return handleFinaliseError(reference, err);
+  }
+};
+
+const handleOrderFailed = async (event) => {
+  console.log(`[PG Webhook] Payment failed or expired for reference ${event.reference}`);
+  await PGdao.updatePendingCheckoutStatus(event.reference, toFailureStatus(event));
+  return reply();
+};
+
+// Picks the handler from the reference prefix. Order of checks matters.
+const routePaymentEvent = (event) => {
+  if (hasPrefix(event.reference, "CARDSAVE_")) return handleCardVerification(event);
+
+  const creditPayment = parseCreditBalanceReference(event.reference);
+  if (creditPayment) return handleCreditPayment(event, creditPayment);
+
+  if (OrderSubcriptionsEp.isSubscriptionReference(event.reference)) {
+    return OrderSubcriptionsEp.handleSubscriptionWebhookEvent(event);
+  }
+
+  if (hasPrefix(event.reference, "CNF_")) return handleOrderConfirmation(event);
+
+  if (event.isPaid) return handleOrderPaid(event);
+  if (isFailureEvent(event)) return handleOrderFailed(event);
+  return reply();
+};
+
 /**
- * 2. WEBHOOK HANDLER (Signed Webhook Verification & Order Finalisation)
+ * 2. WEBHOOK HANDLER
  * Endpoint: POST /api/payment/webhook
  */
-
-
 exports.handleWebhook = async (req, res) => {
   console.log("[HIT]", require("os").hostname(), process.pid);
   let eventId = null;
 
   try {
-    const signatureHeader = req.headers["payments-signature"];
-    const rawBody = req.rawBody || req.body;
-    console.log("[PG Webhook] Request received:", {
-      method: req.method,
-      path: req.originalUrl,
-      hasSignature: Boolean(signatureHeader),
-      rawBodyType: Buffer.isBuffer(rawBody) ? "Buffer" : typeof rawBody,
-      rawBodyLength: Buffer.isBuffer(rawBody)
-        ? rawBody.length
-        : typeof rawBody === "string"
-          ? rawBody.length
-          : undefined,
-    });
-
-    const strategy = paymentGatewayFactory.getGateway("payments_lk");
-    const verification = strategy.verifyAndConstructWebhook(signatureHeader, rawBody);
-
+    const { strategy, verification } = verifyWebhook(req);
     if (!verification.isValid) {
       console.error("[PG Webhook] Invalid signature:", verification.error);
       return res.status(400).json({ error: "Invalid webhook signature" });
     }
 
-    // Card events (card.saved, card.save_failed). Cards live in Payments.lk, so
-    // nothing is stored. This must stay BEFORE parseWebhookEvent so card events
-    // never reach the order parsing.
-    const rawEvent = verification.event; // assumes { type, data }
-    if (typeof rawEvent?.type === "string" && rawEvent.type.startsWith("card.")) {
-      if (rawEvent.type === "card.saved") {
-        const c = rawEvent.data;
-        try {
-          await replaceOldCards(c?.customerEmail, c?.id);
-        } catch (e) {
-          console.error("[Card] could not delete old card:", e.message);
-          return res.status(500).json({ error: "Failed to replace old card" }); // gateway retries
-        }
-      }
-
-      if (rawEvent.type === "card.save_failed") {
-        const p = rawEvent.data; // the payment
-        console.warn("[Card] card.save_failed", p?.id);
-        if (String(p?.reference || "").startsWith("CARDSAVE_") && p?.id) {
-          void refundVerification(p.id, "Card could not be saved: verification payment refunded");
-        }
-      }
-      return res.status(200).json({ received: true });
+    // Card events must be handled BEFORE parseWebhookEvent
+    if (isCardEvent(verification.event)) {
+      const { statusCode, body } = await handleCardEvent(verification.event);
+      return res.status(statusCode).json(body);
     }
 
     const event = strategy.parseWebhookEvent(verification.event);
-    console.log("[PG Webhook] Verified event:", {
-      eventType: event.eventType,
-      reference: event.reference,
-      paymentId: event.paymentId,
-      amount: event.amount,
-      isPaid: event.isPaid,
-    });
+    const { eventType, reference, paymentId, amount, isPaid } = event;
+    console.log("[PG Webhook] Verified event:", { eventType, reference, paymentId, amount, isPaid });
 
-    // Deduplication / Idempotency Check
-    eventId = event.paymentId || `${event.eventType}_${event.reference}`;
+    eventId = paymentId || `${eventType}_${reference}`;
     if (markPaymentProcessed(eventId)) {
       console.log(`[PG Webhook] Duplicate webhook skipped for event ID: ${eventId}`);
       return res.status(200).json({ received: true, duplicate: true });
     }
 
-    // Card verification payment (CARDSAVE_): it has no order session.
-    // If it succeeded, check that the customer ticked "keep card"; if not, refund it.
-    if (typeof event.reference === "string" && event.reference.startsWith("CARDSAVE_")) {
-      if (event.isPaid && event.paymentId) {
-        void reconcileVerification(event.paymentId, event.reference); // don't block the webhook
-      }
-      return res.status(200).json({ received: true });
-    }
-
-    // Polygon Wallet: clearing a negative balance (CREDIT_<userId>_<cents>_<ts>)
-    const creditPayment = parseCreditBalanceReference(event.reference);
-    if (creditPayment) {
-      if (event.isPaid) {
-        if (
-          typeof event.amount !== "number" ||
-          Math.abs(event.amount - creditPayment.amount) > 0.01
-        ) {
-          console.error("[Credit Payment] Gateway amount mismatch:", {
-            reference: event.reference,
-            expected: creditPayment.amount,
-            received: event.amount,
-          });
-          unmarkPaymentProcessed(eventId);
-          return res.status(400).json({ error: "Payment amount mismatch" });
-        }
-
-        try {
-          await WalletDao.settleClear({
-            reference: event.reference,
-            userId: creditPayment.userId,
-            paymentId: event.paymentId,
-            paidAmount: event.amount,
-          });
-          console.log(`[Credit Payment] User ${creditPayment.userId} negative balance cleared`);
-        } catch (creditErr) {
-          if (["AMOUNT_MISMATCH", "NOT_FOUND", "USER_MISMATCH"].includes(creditErr.code)) {
-            console.error(
-              `[Credit Payment] MANUAL REVIEW ${event.reference} (${creditErr.code}): ${creditErr.message}`
-            );
-            return res.status(200).json({ received: true, needsReview: true });
-          }
-          unmarkPaymentProcessed(eventId);
-          console.error("[Credit Payment] Failed to clear credit balance:", creditErr);
-          return res.status(500).json({ error: "Failed to update credit balance" });
-        }
-      } else if (event.eventType === "payment.failed" || event.eventType === "checkout.expired") {
-        await WalletDao.markStatus(
-          event.reference,
-          event.eventType === "checkout.expired" ? "EXPIRED" : "FAILED"
-        );
-      }
-
-      return res.status(200).json({ received: true });
-    }
-
-    // Package subscriptions (SUB_...) are placed by their own endpoint, not the cart flow
-    if (OrderSubcriptionsEp.isSubscriptionReference(event.reference)) {
-      const subResult = await OrderSubcriptionsEp.handleSubscriptionWebhookEvent(event);
-      if (subResult.retry) unmarkPaymentProcessed(eventId);
-      return res.status(subResult.statusCode).json(subResult.body);
-    }
-
-    if (typeof event.reference === "string" && event.reference.startsWith("CNF_")) {
-      if (event.isPaid) {
-        try {
-          const result = await RetailOrderDao.handleConfirmationPaymentSuccess({
-            reference: event.reference,
-            transactionId: event.paymentId,
-            amountPaid: event.amount ?? null,
-          });
-          console.log("[PG Webhook] Order confirmation DB update completed:", {
-            reference: event.reference,
-            result,
-          });
-        } catch (confirmErr) {
-          if (["AMOUNT_MISMATCH", "INSUFFICIENT_CREDIT", "NOT_FOUND"].includes(confirmErr.code)) {
-            console.error(
-              `[PG Webhook] MANUAL REVIEW: paid but could not confirm ${event.reference} (${confirmErr.code}): ${confirmErr.message}`
-            );
-            return res.status(200).json({ received: true, needsReview: true });
-          }
-          processedPaymentIds.delete(String(eventId));
-          console.error(`[PG Webhook] Failed to confirm order for ${event.reference}:`, confirmErr);
-          return res.status(500).json({ error: "Failed to confirm order in database" });
-        }
-      } else {
-        console.log(`[PG Webhook] ${event.eventType} for ${event.reference} - order eka confirm wenne na`);
-      }
-      return res.status(200).json({ received: true });
-    }
-
-    if (event.isPaid) {
-      console.log(`[PG Webhook] Payment succeeded for reference ${event.reference}! Finalising order...`);
-      const pendingSession = await PGdao.getPendingCheckout(event.reference);
-
-      if (!pendingSession) {
-        console.warn(`[PG Webhook] No pending checkout session found for reference ${event.reference}`);
-        return res.status(200).json({ received: true, note: "Session reference not found" });
-      }
-
-      if (pendingSession.status === "COMPLETED") {
-        console.log(`[PG Webhook] Order already fulfilled for reference ${event.reference}`);
-        return res.status(200).json({ received: true, alreadyFulfilled: true });
-      }
-
-      // Atomically claim the session so the status-fallback can't finalise it too
-      const claimed = await PGdao.claimPendingCheckout(event.reference);
-      if (!claimed) {
-        console.log(`[PG Webhook] Reference ${event.reference} is already being fulfilled elsewhere, skipping`);
-        return res.status(200).json({ received: true, alreadyProcessing: true });
-      }
-
-      try {
-        const orderResult = await fulfillPaidCheckout(pendingSession, event.paymentId);
-
-        await PGdao.updatePendingCheckoutStatus(
-          event.reference,
-          "COMPLETED",
-          orderResult.orderId
-        );
-
-        console.log(`[PG Webhook] Order #${orderResult.orderId} successfully finalised via webhook!`);
-      } catch (placeErr) {
-        const NON_RETRYABLE = [
-          "Insufficient credit balance",
-          "Cart snapshot is empty. Cannot create order.",
-          "No schedule dates in checkout payload.",
-        ];
-        const isNonRetryable =
-          NON_RETRYABLE.includes(placeErr.message) ||
-          (placeErr.message || "").startsWith("Marketplace item with ID");
-
-        if (isNonRetryable) {
-          console.error(
-            `[PG Webhook] MANUAL REVIEW / REFUND: paid but could not place order for ${event.reference}: ${placeErr.message}`
-          );
-          await PGdao.updatePendingCheckoutStatus(event.reference, "NEEDS_REVIEW");
-          return res.status(200).json({ received: true, needsReview: true });
-        }
-
-        console.error(`[PG Webhook] Failed to finalise order for ${event.reference}:`, placeErr);
-        try { await PGdao.updatePendingCheckoutStatus(event.reference, "PENDING"); } catch (e) { }
-        unmarkPaymentProcessed(eventId);
-        return res.status(500).json({ error: "Failed to finalise order in database" });
-      }
-    } else if (event.eventType === "payment.failed" || event.eventType === "checkout.expired") {
-      console.log(`[PG Webhook] Payment failed or expired for reference ${event.reference}`);
-      await PGdao.updatePendingCheckoutStatus(
-        event.reference,
-        event.eventType === "checkout.expired" ? "EXPIRED" : "FAILED"
-      );
-    }
-
-    return res.status(200).json({ received: true });
+    const { statusCode, body, retry } = await routePaymentEvent(event);
+    if (retry) unmarkPaymentProcessed(eventId);
+    return res.status(statusCode).json(body);
   } catch (error) {
     console.error("[PG Webhook Error]:", error);
     unmarkPaymentProcessed(eventId);
@@ -991,13 +1018,11 @@ exports.getOrderStatus = async (req, res) => {
       return res.status(400).json({ status: false, message: "Reference is required" });
     }
 
+    // ---- CNF_: order confirmation payment ----
     const confirmationMatch = /^CNF_(\d+)_/.exec(reference);
     if (confirmationMatch) {
       const processOrderId = Number(confirmationMatch[1]);
-      const confirmation = await RetailOrderDao.getConfirmationStatusDao(
-        processOrderId,
-        userId
-      );
+      const confirmation = await RetailOrderDao.getConfirmationStatusDao(processOrderId, userId);
 
       if (!confirmation) {
         return res.status(404).json({ status: false, message: "Order not found" });
@@ -1009,10 +1034,8 @@ exports.getOrderStatus = async (req, res) => {
           try {
             const strategy = paymentGatewayFactory.getGateway("payments_lk");
             const checkoutData = await strategy.retrieveCheckout(checkoutId);
-            const paymentSucceeded =
-              checkoutData?.payment?.status === "succeeded";
 
-            if (paymentSucceeded) {
+            if (checkoutData?.payment?.status === "succeeded") {
               const amountCents = checkoutData.payment?.amountCents;
               if (typeof amountCents !== "number") {
                 return res.status(502).json({
@@ -1022,8 +1045,7 @@ exports.getOrderStatus = async (req, res) => {
               }
               const result = await RetailOrderDao.handleConfirmationPaymentSuccess({
                 reference,
-                transactionId:
-                  checkoutData.payment?.id || checkoutData.paymentId,
+                transactionId: checkoutData.payment?.id || checkoutData.paymentId,
                 amountPaid: amountCents / 100,
               });
               console.log("[Order Status Sync] Confirmation payment synchronized:", {
@@ -1041,19 +1063,16 @@ exports.getOrderStatus = async (req, res) => {
         }
       }
 
-      const updatedConfirmation = await RetailOrderDao.getConfirmationStatusDao(
-        processOrderId,
-        userId
-      );
+      const updated = await RetailOrderDao.getConfirmationStatusDao(processOrderId, userId);
       return res.status(200).json({
         status: true,
-        isCompleted: updatedConfirmation.isConfirmed,
+        isCompleted: updated.isConfirmed,
         orderId: processOrderId,
-        invoiceNumber: updatedConfirmation.invoiceNumber,
+        invoiceNumber: updated.invoiceNumber,
       });
     }
 
-    // Polygon Wallet: clearing a negative balance
+    // ---- CREDIT_: Polygon Wallet (clear negative / recharge) ----
     const creditPayment = parseCreditBalanceReference(reference);
     if (creditPayment) {
       if (String(creditPayment.userId) !== String(userId)) {
@@ -1079,49 +1098,56 @@ exports.getOrderStatus = async (req, res) => {
         return res.status(200).json({ status: true, isCompleted: false, sessionStatus: walletTx.status });
       }
 
-      const checkoutId = req.query.checkout || req.query.checkoutId || walletTx.checkoutId;
-      if (!checkoutId) {
-        return res.status(200).json({ status: true, isCompleted: false, sessionStatus: "PENDING" });
-      }
+      // Saved card payments store "PAY:<paymentId>", hosted ones store the checkout id
+      const stored = String(walletTx.checkoutId || "");
+      const savedPaymentId = stored.startsWith("PAY:") ? stored.slice(4) : null;
+      const checkoutId = savedPaymentId ? null : req.query.checkout || req.query.checkoutId || stored;
+      const pending = { status: true, isCompleted: false, sessionStatus: "PENDING" };
+
+      if (!savedPaymentId && !checkoutId) return res.status(200).json(pending);
 
       try {
-        const strategy = paymentGatewayFactory.getGateway("payments_lk");
-        const checkoutData = await strategy.retrieveCheckout(checkoutId);
-        const paymentSucceeded =
-          checkoutData &&
-          (checkoutData.status === "completed" || checkoutData.payment?.status === "succeeded");
+        let payment;
+        if (savedPaymentId) {
+          payment = await lk.payments.retrieve(savedPaymentId);
+        } else {
+          const strategy = paymentGatewayFactory.getGateway("payments_lk");
+          const checkoutData = await strategy.retrieveCheckout(checkoutId);
+          payment = checkoutData?.payment;
+        }
 
-        if (paymentSucceeded) {
-          const amountCents = checkoutData.payment?.amountCents ?? checkoutData.amountCents;
-          if (typeof amountCents !== "number") {
-            return res.status(502).json({ status: false, message: "Payment verification did not include an amount" });
-          }
-
-          const result = await WalletDao.settleClear({
-            reference,
-            userId,
-            paymentId: checkoutData.payment?.id || checkoutData.paymentId,
-            paidAmount: amountCents / 100,
-          });
-          return res.status(200).json({
-            status: true,
-            isCompleted: true,
-            amount: creditPayment.amount,
-            newBalance: result.newBalance,
+        if (payment?.status === "failed" || payment?.status === "canceled") {
+          // A hosted checkout can be retried, so only close saved card attempts
+          if (savedPaymentId) await WalletDao.markStatus(reference, "FAILED");
+          return res.status(200).json({ ...pending, sessionStatus: "FAILED" });
+        }
+        if (payment?.status !== "succeeded") return res.status(200).json(pending);
+        if (typeof payment.amountCents !== "number") {
+          return res.status(502).json({
+            status: false,
+            message: "Payment verification did not include an amount",
           });
         }
 
+        const result = await WalletDao.settleClear({
+          reference,
+          userId,
+          paymentId: payment.id,
+          paidAmount: payment.amountCents / 100,
+        });
         return res.status(200).json({
           status: true,
-          isCompleted: false,
-          sessionStatus: checkoutData?.status || "PENDING",
+          isCompleted: true,
+          amount: creditPayment.amount,
+          newBalance: result.newBalance,
         });
       } catch (creditStatusErr) {
-        console.error("[Credit Payment] Failed to retrieve payment status:", creditStatusErr);
-        return res.status(502).json({ status: false, message: "Failed to retrieve credit payment status" });
+        console.error("[Wallet] status check failed:", creditStatusErr);
+        return res.status(502).json({ status: false, message: "Failed to retrieve payment status" });
       }
     }
 
+    // ---- ORD_: cart checkout ----
     const pendingSession = await PGdao.getPendingCheckout(reference);
     console.log("[order-status] session:", reference, pendingSession?.status, pendingSession?.orderId);
 
@@ -1149,9 +1175,7 @@ exports.getOrderStatus = async (req, res) => {
     }
 
     // ---- saved card payments (no checkout exists, so check the payment itself) ----
-    const isSavedCardSession = String(pendingSession.sessionId || "").startsWith("PAY:");
-
-    if (isSavedCardSession) {
+    if (String(pendingSession.sessionId || "").startsWith("PAY:")) {
       if (pendingSession.status === "PENDING") {
         const savedPaymentId = pendingSession.sessionId.slice(4);
         let claimedSaved = false;
@@ -1194,7 +1218,6 @@ exports.getOrderStatus = async (req, res) => {
         sessionStatus: pendingSession.status,
       });
     }
-    // ---- END saved card ----
 
     // Fallback sync: If still PENDING, verify directly with Payments.lk API
     const targetCheckoutId = req.query.checkout || req.query.checkoutId || pendingSession.sessionId;
@@ -1216,20 +1239,11 @@ exports.getOrderStatus = async (req, res) => {
           checkoutData &&
           (checkoutData.status === "completed" || checkoutData.payment?.status === "succeeded")
         ) {
-          console.log(
-            `[Order Status Sync] Payment confirmed via Payments.lk API for reference ${reference}! Finalising order...`
-          );
-
           claimed = await PGdao.claimPendingCheckout(reference);
           if (claimed) {
             const paymentId = checkoutData.payment?.id || `pay_${Date.now()}`;
             const orderResult = await fulfillPaidCheckout(pendingSession, paymentId);
-
-            await PGdao.updatePendingCheckoutStatus(
-              reference,
-              "COMPLETED",
-              orderResult.orderId
-            );
+            await PGdao.updatePendingCheckoutStatus(reference, "COMPLETED", orderResult.orderId);
 
             console.log(`[Order Status Sync] Order #${orderResult.orderId} successfully finalised!`);
 
@@ -1407,81 +1421,128 @@ exports.removeCard = async (req, res) => {
 
 /* ───────────── Polygon Wallet (NEW) ───────────── */
 
+const MIN_RECHARGE = 100;
+const MAX_RECHARGE = 1000000;
+
+const isExpired = (card) => {
+  if (!card.expiry?.month || !card.expiry?.year) return false;
+  const year = card.expiry.year < 100 ? 2000 + card.expiry.year : card.expiry.year;
+  const now = new Date();
+  return year < now.getFullYear() || (year === now.getFullYear() && card.expiry.month < now.getMonth() + 1);
+};
+
 exports.getWallet = async (req, res) => {
   try {
     const userId = req.user?.userId || req.user?.id;
-    const [balance, transactions] = await Promise.all([
+    const [balance, transactions, profile] = await Promise.all([
       WalletDao.getBalance(userId),
       WalletDao.getTransactions(userId),
+      PGdao.getUserProfile(userId),
     ]);
-    return res.status(200).json({ status: true, data: { balance, transactions } });
+
+    let savedCard = null;
+    if (profile?.email) {
+      try {
+        const card = await findActiveCard(profile.email);
+        if (card && !isExpired(card)) savedCard = toCardResponse(card, profile);
+      } catch (cardErr) {
+        console.warn("[Wallet] Saved card lookup failed:", cardErr.message);
+      }
+    }
+    return res.status(200).json({ status: true, data: { balance, transactions, savedCard } });
   } catch (err) {
     console.error("[Wallet] get failed:", err);
     return res.status(500).json({ status: false, message: "Failed to load wallet" });
   }
 };
 
-exports.clearNegativeBalance = async (req, res) => {
+exports.rechargeWallet = async (req, res) => {
   try {
     const userId = req.user?.userId || req.user?.id;
+    const amount = Math.round(Number(req.body?.amount) * 100) / 100;
+    const useSavedCard = req.body?.useSavedCard === true;
+
     const balance = await WalletDao.getBalance(userId);
-    if (balance >= 0) {
-      return res.status(400).json({ status: false, message: "Your wallet balance is not negative." });
+    const due = balance < 0 ? Math.round(-balance * 100) / 100 : 0;
+    const min = due > 0 ? due : MIN_RECHARGE;
+    const max = Math.max(MAX_RECHARGE, due);
+
+    if (!Number.isFinite(amount) || amount < min || amount > max) {
+      return res.status(400).json({
+        status: false,
+        message: `Enter an amount between Rs. ${min.toFixed(2)} and Rs. ${max.toFixed(2)}.`,
+      });
     }
 
-    const amount = Math.round(Math.abs(balance) * 100) / 100;
     const amountCents = Math.round(amount * 100);
+    const reference = `CREDIT_${userId}_${amountCents}_${Date.now()}`;
+    // Provisional type. settleClear decides the final split.
+    const type = due > 0 ? "CLEAR_NEGATIVE" : "RECHARGE_BALANCE";
     const profile = (await PGdao.getUserProfile(userId)) || {};
-    const saveCardInfo = await getSaveCardAvailability(profile);
+
+    if (useSavedCard) {
+      const card = profile.email ? await findActiveCard(profile.email) : null;
+      if (!card || isExpired(card)) {
+        return res.status(409).json({ status: false, message: "No usable saved card. Pay via the gateway." });
+      }
+
+      // Row first: the webhook can arrive before the charge call returns
+      await WalletDao.createPending({ userId, reference, checkoutId: null, type, amount });
+
+      let payment;
+      try {
+        payment = await paymentGatewayFactory.getGateway("payments_lk").chargeSavedCard({
+          cardId: card.id,
+          amount,
+          description: "Polygon Wallet payment",
+          reference,
+        });
+      } catch (chargeErr) {
+        console.error("[Wallet] Saved card charge failed:", { reference, reason: chargeErr?.reason });
+        await WalletDao.markStatus(reference, "FAILED");
+        return res.status(502).json({ status: false, message: "Could not charge your saved card." });
+      }
+
+      if (payment?.id) await WalletDao.setCheckoutId(reference, `PAY:${payment.id}`);
+      return res.status(200).json({ status: true, data: { reference, amount, checkoutUrl: null } });
+    }
 
     let returnPath = String(req.body?.returnPath || "/");
     if (!returnPath.startsWith("/") || returnPath.startsWith("//")) returnPath = "/";
-
     const origin =
       req.get("origin") ||
       (req.get("referer") ? new URL(req.get("referer")).origin : null) ||
       process.env.FRONTEND_URL;
 
-    // Must match parseCreditBalanceReference: CREDIT_<userId>_<amountCents>_<timestamp>
-    const reference = `CREDIT_${userId}_${amountCents}_${Date.now()}`;
-
-
-
-    const saveCard = Boolean(profile.email);
-
     const checkout = await lk.checkouts.create(
       {
         amountCents,
-        description: "Polygon Wallet balance payment",
+        description: "Polygon Wallet payment",
         reference,
         customer: {
           name: `${profile.firstName || ""} ${profile.lastName || ""}`.trim() || "Customer",
           ...(profile.email ? { email: profile.email } : {}),
         },
-        saveCard,
+        saveCard: Boolean(profile.email),
         successUrl: `${origin}${returnPath}?wallet=return&reference=${reference}`,
         cancelUrl: `${origin}${returnPath}`,
       },
       { idempotencyKey: reference }
     );
 
-    // Ledger row first, so webhook / status fallback can always find it
-    await WalletDao.createPendingClear({
-      userId,
-      reference,
-      checkoutId: checkout.id,
-      amount,
-    });
-
-    return res.status(200).json({
-      status: true,
-      data: { checkoutUrl: checkout.url, reference, amount },
-    });
+    await WalletDao.createPending({ userId, reference, checkoutId: checkout.id, type, amount });
+    return res.status(200).json({ status: true, data: { reference, amount, checkoutUrl: checkout.url } });
   } catch (err) {
-    console.error("[Wallet] clear failed:", err);
+    console.error("[Wallet] recharge failed:", err);
     return res.status(502).json({ status: false, message: "Could not start payment. Please try again." });
   }
 };
+
+/* ── In getOrderStatus: replace everything from
+      "const checkoutId = req.query.checkout || req.query.checkoutId || walletTx.checkoutId;"
+      to the end of the "if (creditPayment)" block with this ── */
+
+
 
 /* ───────────── Card verification helpers ───────────── */
 
