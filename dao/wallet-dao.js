@@ -49,6 +49,49 @@ exports.getTransactions = (userId, limit = 20) =>
     )
   );
 
+exports.getSubscriptionAllocations = (userId) =>
+  withConn(async (c) => {
+    const rows = await q(
+      c,
+      `SELECT os.id AS subscriptionId,
+              os.orderId,
+              COALESCE(os.grpStatus, 'Active') AS status,
+              COALESCE(os.usedallocated, 0) AS remainingAmount,
+              DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS endsOn,
+              (SELECT DATE_FORMAT(MAX(pod.pauseDate), '%Y-%m-%d')
+                 FROM orderpauseddates pod WHERE pod.orderId = os.orderId) AS pausedUntil,
+              (SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+                 FROM processorders po
+                 INNER JOIN orderpackage op ON op.orderId = po.id
+                 INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+                WHERE po.orderId = o.id) AS packageName,
+              o.createdAt
+         FROM ordersubcriptions os
+         INNER JOIN orders o ON o.id = os.orderId
+        WHERE o.userId = ?
+          AND COALESCE(os.grpStatus, 'Active') IN ('Active', 'Paused')
+        ORDER BY o.createdAt DESC, os.id DESC`,
+      [userId]
+    );
+
+    const subscriptions = rows.map((r) => ({
+      subscriptionId: r.subscriptionId,
+      orderId: r.orderId,
+      packageName: r.packageName || "Subscription Package",
+      status: r.status,
+      remainingAmount: round2(r.remainingAmount),
+      endsOn: r.endsOn,
+      pausedUntil: r.status === "Paused" ? r.pausedUntil : null,
+      createdAt: r.createdAt,
+    }));
+
+    return {
+      totalAllocated: round2(subscriptions.reduce((sum, s) => sum + s.remainingAmount, 0)),
+      count: subscriptions.length,
+      subscriptions,
+    };
+  });
+
 // One payment may have 2 rows: return them as one (total amount, final balance)
 exports.getByReference = (reference) =>
   withConn(async (c) => {
