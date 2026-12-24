@@ -121,8 +121,9 @@ exports.getAllSlidesDao = () => {
 exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
   return new Promise((resolve, reject) => {
     let sql = `
-      SELECT 
+      SELECT
         m.id,
+        m.isEnable,
         m.displayName,
         m.normalPrice,
         m.discountedPrice,
@@ -148,7 +149,6 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
       LEFT JOIN cart ct ON ct.userId = ?
       LEFT JOIN cartadditionalitems ca ON ca.cartId = ct.id AND ca.productId = m.id
       WHERE m.category = 'Wholesale'
-        AND m.isEnable = 1
     `;
 
     // userId param must come first — it's used in the LEFT JOIN above
