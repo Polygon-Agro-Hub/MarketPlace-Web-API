@@ -179,10 +179,11 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         o.ordType AS ordType,
         o.validityPeriod AS validityPeriod,
         (
-          SELECT SUM(mp.productPrice)
-          FROM orderpackage op
-          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE op.orderId = po.id
+          SELECT os.packPrice
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
         ) AS packFee,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
@@ -2833,6 +2834,10 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       [subscription.id]
     );
 
+    if (!confirmed) {
+      await insertCancelTransaction(conn, processOrderId, subscription.packPrice);
+    }
+
     console.log("[Order Confirmation] Subscription delivery saved:", {
       orderId,
       sheduleDate,
@@ -2890,6 +2895,12 @@ const getConfirmationStatusDao = async (processOrderId, userId) => {
 
 const CUSTOMER_CANCEL_NOTE = "The customer voluntarily cancelled the order.";
 
+const insertCancelTransaction = (conn, processOrderId, amount) =>
+  conn.query(
+    `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
+    [processOrderId, round2(toNum(amount)), CUSTOMER_CANCEL_NOTE]
+  );
+
 const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
   const conn = await collectionofficer.promise().getConnection();
   try {
@@ -2928,6 +2939,9 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
 
     if (po.ordType === "Subscription") {
       await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+      if (Number(po.isPaid) === 1) {
+        await insertCancelTransaction(conn, processOrderId, po.amount);
+      }
       if (!(await isFirstProcessOrderOfOrder(conn, po.orderId, processOrderId))) {
         await conn.query(
           `UPDATE ordersubcriptions
@@ -2959,10 +2973,7 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
 
     if (Number(po.isPaid) === 1) {
-      await conn.query(
-        `INSERT INTO returncanceltransaction (orderId, amount, note) VALUES (?, ?, ?)`,
-        [processOrderId, creditRefund, CUSTOMER_CANCEL_NOTE]
-      );
+      await insertCancelTransaction(conn, processOrderId, creditRefund);
     }
 
     await conn.commit();
@@ -3121,7 +3132,7 @@ const hasPausedDates = (orderId) => {
   });
 };
 
-const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the paused and cancelled orders.";
+const SUBSCRIPTION_CANCEL_NOTE = "The total amount for the returned, paused and cancelled orders.";
 
 const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
   withTransaction(async (conn) => {
@@ -3141,19 +3152,27 @@ const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
     }
 
     const fee = round2(toNum(cancelFee));
+    const transactionAmount = toNum(sub.usedallocated) - fee;
 
     const [result] = await conn.query(
       `UPDATE ordersubcriptions
           SET grpStatus = 'Cancelled',
               cancelFee = ?,
-              usedallocated = GREATEST(COALESCE(usedallocated, 0) - ?, 0)
+              usedallocated = 0
         WHERE id = ?`,
-      [fee, fee, sub.id]
+      [fee, sub.id]
     );
 
     await conn.query(
       `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
-      [orderId, SUBSCRIPTION_CANCEL_NOTE, fee]
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount ]
+    );
+
+    await conn.query(
+      `UPDATE marketplaceusers m
+       SET m.creditBalance = m.creditBalance + ?
+       WHERE m.id = ?`,
+      [transactionAmount, userId]
     );
 
     return result;

@@ -15,6 +15,8 @@ const cartRoutes = require('./routes/Cart');
 const upload = require("./routes/upload.router");
 const paymentGatewayRoutes = require('./routes/paymentGateway');
 const orderSubcriptionsRoutes = require('./routes/OrderSubcriptions');
+const cornRoutes = require('./routes/Corn');
+
 
 const app = express();
 const port = process.env.PORT || 3200;
@@ -95,6 +97,7 @@ app.use('/api/cart', cartRoutes);
 app.use('/api/upload', upload);
 app.use('/api/payment', paymentGatewayRoutes);
 app.use('/api/order-subscription', orderSubcriptionsRoutes);
+app.use('/corn', cornRoutes);
 
 server.listen(port, () => {
   console.log(`Server running on http://localhost:${port}`);
