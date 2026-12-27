@@ -479,7 +479,7 @@ exports.getCartDetails = async (req, res) => {
 // ruccuring option for order placement
 
 exports.createOrder = (req, res) => {
-  return new Promise(async (resolve, reject) => {
+  return new Promise(async (resolve) => {
     const { error, value } = createOrderValidationSchema.validate(req.body, {
       abortEarly: false,
       stripUnknown: true,
@@ -495,24 +495,12 @@ exports.createOrder = (req, res) => {
     }
 
     const {
-      cartId,
-      checkoutDetails,
-      paymentMethod,
-      discountAmount,
-      grandTotal,
-      orderApp = 'Marketplace',
-      deliveryCharge = 0,
-      creditPaid = 0,
-      moneyPaid = 0,
+      cartId, checkoutDetails, paymentMethod, discountAmount, grandTotal,
+      orderApp = 'Marketplace', deliveryCharge = 0, creditPaid = 0, moneyPaid = 0,
       isFinalizeImdt = 0,
     } = value;
 
-    console.log('grandTotal:', grandTotal);
-    console.log('creditPaid:', creditPaid, 'moneyPaid:', moneyPaid);
-    console.log('checkoutDetails received:', checkoutDetails);
-
     const { userId } = req.user;
-    console.log('userId for order:', userId);
     console.log("Order creation started", { cartId, userId });
 
     const fail = (status, body) => {
@@ -525,8 +513,6 @@ exports.createOrder = (req, res) => {
     if (!grandTotal || grandTotal <= 0) return fail(400, { error: "Valid grand total is required" });
     if (!paymentMethod) return fail(400, { error: "Payment method is required" });
 
-    // Parse only here. The creditPaid + moneyPaid split is validated further down,
-    // once we know whether the card payment is deferred (depends on the schedule date).
     const parsedCreditPaid = Math.round((parseFloat(creditPaid) || 0) * 100) / 100;
     const parsedMoneyPaid = Math.round((parseFloat(moneyPaid) || 0) * 100) / 100;
     const roundedGrandTotal = Math.round(parseFloat(grandTotal) * 100) / 100;
@@ -537,18 +523,13 @@ exports.createOrder = (req, res) => {
       phoneCode2, phone2, scheduleType, deliveryDate, timeSlot, fullName,
       centerId, couponValue = 0, isCoupon = false, geoLatitude = null,
       geoLongitude = null, companycenterId,
-      couponCode = null,          // needed to look the coupon up on the server
-      couponType = null,
+      couponCode = null,
+      couponCodes = [],
       saveAs = null,
       selectedDays = null,
       validPeriod = null,
       sheduleDate = null,
     } = checkoutDetails;
-
-    console.log('Coupon details extracted:', { couponValue, isCoupon, couponCode });
-    console.log('Geolocation details extracted:', { geoLatitude, geoLongitude });
-    console.log('SaveAs extracted:', saveAs);
-    console.log('Recurring schedule extracted:', { selectedDays, validPeriod, sheduleDate });
 
     if (!deliveryMethod || !title || !phone1 || !fullName) {
       return fail(400, {
@@ -556,8 +537,8 @@ exports.createOrder = (req, res) => {
       });
     }
 
-    // A coupon can't be applied without its code
-    if (isCoupon && !String(couponCode || '').trim()) {
+    const codes = CartDao.readCouponCodes({ couponCodes, couponCode });
+    if (isCoupon && !codes.length) {
       return fail(400, { error: "Coupon code is required when a coupon is applied" });
     }
 
@@ -570,9 +551,7 @@ exports.createOrder = (req, res) => {
         }
       } else if (buildingType === 'house') {
         if (!houseNo || !street) {
-          return fail(400, {
-            error: "For house delivery, houseNo and street are required"
-          });
+          return fail(400, { error: "For house delivery, houseNo and street are required" });
         }
       }
       if (!cityName) {
@@ -584,12 +563,6 @@ exports.createOrder = (req, res) => {
       }
     }
 
-    // ------------------------------------------------------------------
-    // Build the schedule dates BEFORE opening the DB connection, using the
-    // SAME rules as getCheckoutScheduleInfo / OrderListModal (gap days,
-    // 6 PM cutoff, one-time package end dates). Client dates are never
-    // trusted for recurring orders.
-    // ------------------------------------------------------------------
     let scheduleDates;
     let scheduleWindow;
     const isRecurring = (scheduleType || "One Time") !== "One Time";
@@ -608,16 +581,8 @@ exports.createOrder = (req, res) => {
 
     try {
       scheduleWindow = getScheduleWindow(oneTimePackages, buyerType);
-      console.log('Schedule window:', {
-        buyerType,
-        gapDays: scheduleWindow.gapDays,
-        earliestDate: scheduleWindow.earliestDate,
-      });
-
       scheduleDates = generateScheduleDates({
         scheduleType: scheduleType || "One Time",
-        // One Time: the date the user picked (YYYY-MM-DD).
-        // Fallback: date part of sheduleDate.
         deliveryDate: (deliveryDate ? String(deliveryDate).slice(0, 10) : null) || (sheduleDate ? String(sheduleDate).slice(0, 10) : null),
         selectedDays,
         validPeriod,
@@ -633,23 +598,8 @@ exports.createOrder = (req, res) => {
       });
     }
 
-    // Dates are already ascending; index 0 is the earliest = the paying order
-    console.log(`Generated ${scheduleDates.length} schedule date(s):`, scheduleDates);
-
-    // ------------------------------------------------------------------
-    // Deferred card payment:
-    // Card chosen and money is still owed after credit, but the first schedule
-    // date is NOT the earliest possible date -> the frontend skipped the payment
-    // gateway, so the card part is not paid yet.
-    //   - Credit that the customer applied IS paid now (recorded + deducted).
-    //   - moneyPaid is recorded as 0 (the card part is paid later).
-    //   - amount is recorded as 0 (nothing is charged now).
-    // Orders fully covered by credit are NOT deferred.
-    // ------------------------------------------------------------------
     const toDateStr = (v) => (v ? String(v).slice(0, 10) : null);
     const earliestPossibleDate = toDateStr(scheduleWindow?.earliestDate);
-
-    // Amount still to be paid by card after credit
     const remainingAfterCredit = Math.round((roundedGrandTotal - parsedCreditPaid) * 100) / 100;
 
     const isDeferredCardPayment =
@@ -657,45 +607,27 @@ exports.createOrder = (req, res) => {
       remainingAfterCredit > 0 &&
       toDateStr(scheduleDates[0]) !== earliestPossibleDate;
 
-    // Validate the credit / money split
     if (parsedCreditPaid > roundedGrandTotal + 0.01) {
       return fail(400, { error: "creditPaid cannot exceed the grand total" });
     }
-    // Deferred card payment: moneyPaid is ignored (recorded as 0 below),
-    // so only non-deferred orders need creditPaid + moneyPaid == grandTotal.
     if (
       !isDeferredCardPayment &&
       Math.abs(parsedCreditPaid + parsedMoneyPaid - roundedGrandTotal) > 0.01
     ) {
-      return fail(400, {
-        error: "creditPaid and moneyPaid must add up to the grand total"
-      });
+      return fail(400, { error: "creditPaid and moneyPaid must add up to the grand total" });
     }
 
-    // Credit is always recorded and deducted; only the money part is deferred
     const recordedCreditPaid = parsedCreditPaid;
     const recordedMoneyPaid = isDeferredCardPayment ? 0 : parsedMoneyPaid;
 
-    console.log('isDeferredCardPayment:', isDeferredCardPayment, {
-      earliestPossibleDate,
-      firstScheduleDate: scheduleDates[0],
-      remainingAfterCredit,
-      recordedCreditPaid,
-      recordedMoneyPaid,
-    });
-
     let orderId;
-    let processOrderResults = [];   // only the FIRST process order is created now
-    let addressId;
+    let processOrderResults = [];
     let cartItems = [];
-    let hasPackages = false;        // set once the cart items are loaded in the transaction
+    let hasPackages = false;
     let creditDeductionResult = { deducted: 0, newBalance: null };
     let creditLimitBonusResult = { applied: false };
-    let couponInfo = null;          // set once the coupon has been verified + claimed in the transaction
+    let couponInfo = null;
 
-    // A process order is confirmed only when its date IS the earliest possible date AND
-    //   - the order is immediate-finalize (isFinalizeImdt = 1), OR
-    //   - the cart has no packages (additional items only)
     const computeIsConfirmed = (dateIso) =>
       (!!isFinalizeImdt || !hasPackages) &&
         !!earliestPossibleDate &&
@@ -728,8 +660,6 @@ exports.createOrder = (req, res) => {
           return resolve();
         }
 
-        console.log('Transaction started');
-
         CartDao.validateCart(cartId, userId)
           .then((cartExists) => {
             if (!cartExists) {
@@ -738,27 +668,19 @@ exports.createOrder = (req, res) => {
             return CartDao.checkCartItemsAvailability(cartId);
           })
           .then((availability) => {
-            if (availability.hasUnavailableItems) {
-              console.log('Order not placed — some cart items are no longer available:', availability);
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
+            if (availability.hasUnavailableItems) return ITEMS_UNAVAILABLE_SENTINEL;
             return CartDao.getCartItems(cartId);
           })
           .then((itemsOrSentinel) => {
-            if (itemsOrSentinel === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
+            if (itemsOrSentinel === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
 
             cartItems = itemsOrSentinel;
-            console.log('Retrieved cart items from backend:', cartItems.length);
-
             if (!cartItems || cartItems.length === 0) {
               throw new Error("Cart is empty. Cannot create order.");
             }
-
             hasPackages = cartItems.some((item) => item.itemType === 'package');
 
-            const orderData = {
+            return CartDao.createOrderWithTransaction(connection, {
               userId,
               orderApp,
               delivaryMethod: deliveryMethod,
@@ -776,88 +698,56 @@ exports.createOrder = (req, res) => {
               longitude: geoLongitude ? parseFloat(geoLongitude) : null,
               companycenterId: parseInt(companycenterId) || null,
               isFinalizeImdt: isFinalizeImdt ? 1 : 0
-            };
-
-            console.log('Final orderData being sent:', orderData);
-            return CartDao.createOrderWithTransaction(connection, orderData);
+            });
           })
           .then((newOrderIdOrSentinel) => {
-            if (newOrderIdOrSentinel === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
-            if (!newOrderIdOrSentinel) {
-              throw new Error("Failed to create order");
-            }
+            if (newOrderIdOrSentinel === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
+            if (!newOrderIdOrSentinel) throw new Error("Failed to create order");
             orderId = newOrderIdOrSentinel;
-            console.log('Order created with ID:', orderId);
 
-            if (deliveryMethod === 'home') {
-              const addressData = {
+            if (deliveryMethod !== 'home') return null;
+            return CartDao.createOrderAddressWithTransaction(
+              connection,
+              orderId,
+              {
                 buildingNo, buildingName,
                 unitNo: flatNumber, floorNo: floorNumber,
                 houseNo, streetName: street, city: cityName,
                 saveAs: saveAs || null
-              };
-              return CartDao.createOrderAddressWithTransaction(
-                connection, orderId, addressData, buildingType
-              );
-            } else {
-              console.log('Skipping address creation for pickup delivery');
-              return Promise.resolve(null);
-            }
+              },
+              buildingType
+            );
           })
-          .then((newAddressIdOrSentinel) => {
-            if (newAddressIdOrSentinel === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
-
-            addressId = newAddressIdOrSentinel;
-            if (addressId) {
-              console.log('Order address created with ID:', addressId);
-            }
-
-            // ------------------------------------------------------------
-            // Verify + claim the coupon INSIDE the transaction.
-            // The coupon row is locked and every rule is re-checked against the
-            // live data, so a coupon that was fine at "Apply" time but is used up
-            // (or already used by this user) by now is rejected here.
-            // Vouchers also get usedCount + 1 (guarded by usedCount < allowCount).
-            // A throw rolls everything back, including the increment.
-            // ------------------------------------------------------------
+          .then((previous) => {
+            if (previous === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
             if (!isCoupon) return null;
 
-            return CartDao.getCartCouponTotalsDao(cartId).then((cartTotals) =>
-              CartDao.reserveCouponWithTransaction(connection, {
-                couponCode: String(couponCode).trim(),
-                userId,
-                deliveryMethod,
-                hasPackages,   // needed for "Package Only" coupons
-                cartTotals,    // needed for the Fixed Amount vs order total rule
-              })
-            ).then((info) => {
-              couponInfo = info;
-              console.log('Coupon verified and reserved:', couponInfo);
-            });
+            // lock, re-check and claim every code inside the transaction
+            return CartDao.getCartCouponTotalsDao(cartId)
+              .then((cartTotals) =>
+                CartDao.reserveCouponsWithTransaction(connection, {
+                  couponCodes: codes,
+                  userId,
+                  deliveryMethod,
+                  hasPackages,
+                  cartTotals,
+                })
+              )
+              .then((info) => {
+                CartDao.assertCouponValue(info, couponValue);
+                couponInfo = info;
+              });
           })
           .then((sentinelOrVoid) => {
-            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
+            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
 
-            // ------------------------------------------------------------
-            // Create ONLY the first (paying) process order now, to keep order
-            // placement fast. Remaining recurring orders are generated later
-            // from ordersubcriptions.allSheduleDates.
-            // The QR code is generated only when the first date == EPSD.
-            // ------------------------------------------------------------
             return CartDao.buildRecurringRowAmounts(connection, {
               grandTotal, discountAmount, deliveryCharge,
               couponInfo, couponValue, deliveryMethod, cityName, isRecurring,
             }).then(({ first }) => {
               const firstDate = scheduleDates[0];
-              const isEarliestDate = toDateStr(firstDate) === earliestPossibleDate;
 
-              const processOrderData = {
+              return CartDao.createProcessOrderWithTransaction(connection, {
                 orderId,
                 paymentMethod,
                 amount: isDeferredCardPayment ? 0 : parseFloat(grandTotal),
@@ -869,50 +759,33 @@ exports.createOrder = (req, res) => {
                 isCoupon: couponInfo ? 1 : 0,
                 couponId: couponInfo ? couponInfo.couponId : null,
                 couponType: couponInfo ? couponInfo.type : null,
-                couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
-                ...first,                       // total, fullTotal, discount, deliveryCharge
+                couponValue: couponInfo ? couponInfo.totalDiscount : 0,
+                coupons: couponInfo ? couponInfo.coupons : [],
+                ...first,
                 isPayingOrder: true,
                 isConfirmed: computeIsConfirmed(firstDate),
-                generateQr: isEarliestDate,     // no QR unless date == EPSD
+                generateQr: toDateStr(firstDate) === earliestPossibleDate,
                 sheduleDate: firstDate,
-              };
-
-              return CartDao.createProcessOrderWithTransaction(connection, processOrderData)
-                .then((po) => { processOrderResults.push(po); });
+              }).then((po) => { processOrderResults.push(po); });
             });
           })
           .then((sentinelOrVoid) => {
-            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
+            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
 
-            // Save order items for the FIRST process order only.
-            const firstPo = processOrderResults[0];
             return CartDao.saveOrderItemsWithTransaction(
-              connection, orderId, firstPo.insertId, cartItems
+              connection, orderId, processOrderResults[0].insertId, cartItems
             ).then(() =>
-              // Recurring: one ordersubcriptions row holding every date
               isRecurring
-                ? CartDao.createOrderSubscriptionWithTransaction(connection, {
-                  orderId,
-                  scheduleDates,
-                })
+                ? CartDao.createOrderSubscriptionWithTransaction(connection, { orderId, scheduleDates })
                 : null
             );
           })
           .then((sentinelOrVoid) => {
-            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) {
-              return ITEMS_UNAVAILABLE_SENTINEL;
-            }
+            if (sentinelOrVoid === ITEMS_UNAVAILABLE_SENTINEL) return ITEMS_UNAVAILABLE_SENTINEL;
 
-            console.log(`Order items saved for the first process order (${scheduleDates.length} date(s) scheduled in total)`);
-
-            // Credit is deducted ONCE, using the credit actually paid at order time.
-            // This includes credit + deferred card orders (only the card part is deferred).
             return CartDao.applyCreditLimitBonusIfEligible(connection, userId)
               .then((bonusResult) => {
                 creditLimitBonusResult = bonusResult;
-                console.log('Credit limit bonus check result:', creditLimitBonusResult);
                 return CartDao.deductUserCreditWithTransaction(connection, userId, recordedCreditPaid);
               });
           })
@@ -931,13 +804,11 @@ exports.createOrder = (req, res) => {
             }
 
             creditDeductionResult = deductionResultOrSentinel;
-            console.log('Credit deduction result:', creditDeductionResult);
 
             connection.commit((commitErr) => {
               if (commitErr) {
                 console.error('Error committing transaction:', commitErr);
                 connection.rollback(() => {
-                  console.log('Transaction rolled back due to commit error');
                   releaseConnection(connection);
                   res.status(500).json({ error: "Transaction commit failed" });
                   resolve();
@@ -945,17 +816,13 @@ exports.createOrder = (req, res) => {
                 return;
               }
 
-              console.log('Transaction committed successfully');
               releaseConnection(connection);
 
-              // A voucher was used on this order -> send a random giveaway voucher.
-              // Fire-and-forget, outside the transaction: an email failure never affects the order.
-              if (couponInfo && couponInfo.category === 'Vouchers') {
+              if (couponInfo?.coupons.some((c) => c.category === 'Vouchers')) {
                 GiftVoucherService.sendGiftVoucherToUser(userId)
                   .catch((err) => console.error('Gift voucher email failed:', err.message));
               }
 
-              // Save the delivery address to Saved Addresses (skips duplicates)
               if (deliveryMethod === 'home') {
                 CartDao.saveUserAddressIfNew(userId, buildingType, {
                   saveAs, title, fullName,
@@ -972,55 +839,38 @@ exports.createOrder = (req, res) => {
               }
 
               CartDao.clearCart(cartId)
-                .then((cartCleared) => {
-                  if (cartCleared) {
-                    console.log(`Cart ${cartId} cleared successfully`);
-                  } else {
-                    console.warn(`Cart ${cartId} was not found or already cleared`);
-                  }
-                })
-                .catch((cartError) => {
-                  console.warn('Warning: Could not clear cart:', cartError);
-                })
+                .catch((cartError) => console.warn('Could not clear cart:', cartError))
                 .finally(() => {
-                  const primaryProcessOrder = processOrderResults[0];
+                  const po = processOrderResults[0];
 
                   console.log("Order creation success", {
                     orderId,
-                    processOrderIds: processOrderResults.map((p) => p.insertId),
-                    scheduleDateCount: scheduleDates.length,
                     userId,
-                    isDeferredCardPayment,
-                    creditPaid: recordedCreditPaid,
-                    newCreditBalance: creditDeductionResult.newBalance,
                     creditLimitBonusApplied: creditLimitBonusResult.applied,
-                    creditLimitBonusTier: creditLimitBonusResult.tier,
-                    couponId: couponInfo ? couponInfo.couponId : null
+                    couponIds: couponInfo ? couponInfo.coupons.map((c) => c.couponId) : [],
                   });
 
                   res.status(201).json({
                     status: true,
                     message: "Order created successfully",
-                    orderId: orderId,
-                    processOrderId: primaryProcessOrder?.insertId,   // backward-compat
-                    invNo: primaryProcessOrder?.invNo,               // used by the order SMS on the frontend
+                    orderId,
+                    processOrderId: po?.insertId,
+                    invNo: po?.invNo,
                     data: {
                       orderId,
-                      // only the first process order exists now
-                      processOrders: processOrderResults.map((po, idx) => ({
-                        processOrderId: po.insertId,
-                        invoiceNumber: po.invNo,
-                        qrCodeUrl: po.qrCodeUrl,
+                      processOrders: processOrderResults.map((p, idx) => ({
+                        processOrderId: p.insertId,
+                        invoiceNumber: p.invNo,
+                        qrCodeUrl: p.qrCodeUrl,
                         sheduleDate: scheduleDates[idx],
                         isPayingOrder: true,
                         isConfirmed: computeIsConfirmed(scheduleDates[idx]) === 1,
                       })),
                       scheduleDates,
                       totalOrderCount: scheduleDates.length,
-                      // backward-compat fields (first schedule date)
-                      processOrderId: primaryProcessOrder?.insertId,
-                      invoiceNumber: primaryProcessOrder?.invNo,
-                      qrCodeUrl: primaryProcessOrder?.qrCodeUrl,
+                      processOrderId: po?.insertId,
+                      invoiceNumber: po?.invNo,
+                      qrCodeUrl: po?.qrCodeUrl,
                       total: grandTotal,
                       status: 'Ordered',
                       isDeferredCardPayment,
@@ -1037,11 +887,9 @@ exports.createOrder = (req, res) => {
             console.error("Error in createOrder transaction:", error);
 
             connection.rollback(() => {
-              console.log('Transaction rolled back due to error');
               releaseConnection(connection);
 
               if (error.isCouponError) {
-                // coupon not usable at order time (used up, already used, expired...)
                 res.status(400).json({
                   status: false,
                   code: error.code || "COUPON_UNAVAILABLE",
@@ -1050,9 +898,10 @@ exports.createOrder = (req, res) => {
                 });
               } else if (error.message === "Cart not found or doesn't belong to user") {
                 res.status(404).json({ error: error.message });
-              } else if (error.message === "Cart is empty. Cannot create order.") {
-                res.status(400).json({ error: error.message });
-              } else if (error.message === "Insufficient credit balance") {
+              } else if (
+                error.message === "Cart is empty. Cannot create order." ||
+                error.message === "Insufficient credit balance"
+              ) {
                 res.status(400).json({ error: error.message });
               } else {
                 res.status(500).json({

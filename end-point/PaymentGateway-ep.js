@@ -70,29 +70,16 @@ const rollbackTx = (conn) => new Promise((resolve) => conn.rollback(() => resolv
  */
 const placeOrderAfterPayment = async (payload, paymentId) => {
   const {
-    userId,
-    cartId,
-    cartItems,
-    checkoutDetails,
-    scheduleDates,
-    earliestPossibleDate,
-    hasPackages,
-    isRecurring,
-    orderApp = "Marketplace",
-    isFinalizeImdt = 0,
-    grandTotal,
-    discountAmount,
-    deliveryCharge,
-    creditPaid,
-    moneyPaid,
-    reference,
+    userId, cartId, cartItems, checkoutDetails, scheduleDates, earliestPossibleDate,
+    hasPackages, isRecurring, orderApp = "Marketplace", isFinalizeImdt = 0,
+    grandTotal, discountAmount, deliveryCharge, creditPaid, moneyPaid,
   } = payload;
 
   const {
     buildingType, houseNo, street, cityName, buildingNo, buildingName,
     flatNumber, floorNumber, deliveryMethod, title, phoneCode1, phone1,
     phoneCode2, phone2, scheduleType, timeSlot, fullName, centerId,
-    couponValue = 0, isCoupon = false, couponCode = null,
+    couponValue = 0, isCoupon = false, couponCode = null, couponCodes = [],
     geoLatitude = null, geoLongitude = null,
     companycenterId, saveAs = null, selectedDays = null,
     validPeriod = null,
@@ -113,7 +100,7 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       ? 1
       : 0;
 
-  let couponInfo = null; // set once the coupon is verified + claimed in the transaction
+  let couponInfo = null;
 
   const connection = await getConnection();
   try {
@@ -133,7 +120,6 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       }
     }
 
-    // 1. Order
     const orderId = await CartDao.createOrderWithTransaction(connection, {
       userId,
       orderApp,
@@ -158,44 +144,35 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
     });
     if (!orderId) throw new Error("Failed to create order");
 
-    // 2. Address (home delivery only)
     if (deliveryMethod === "home") {
       await CartDao.createOrderAddressWithTransaction(
         connection,
         orderId,
         {
-          buildingNo,
-          buildingName,
-          unitNo: flatNumber,
-          floorNo: floorNumber,
-          houseNo,
-          streetName: street,
-          city: cityName,
+          buildingNo, buildingName,
+          unitNo: flatNumber, floorNo: floorNumber,
+          houseNo, streetName: street, city: cityName,
           saveAs: saveAs || null,
         },
         buildingType
       );
     }
 
-    // 2b. Verify + claim the coupon inside the transaction
-    //     (locks the coupon row, re-checks every rule, usedCount + 1 for vouchers)
-    if (isCoupon && String(couponCode || "").trim()) {
-      const cartTotals = await CartDao.getCartCouponTotalsDao(cartId);
-      couponInfo = await CartDao.reserveCouponWithTransaction(connection, {
-        couponCode: String(couponCode).trim(),
+    // Lock, re-check and claim every code. No cartTotals: amounts were verified in
+    // initiatePayment and the customer has already paid.
+    const codes = CartDao.readCouponCodes({ couponCodes, couponCode });
+    if (isCoupon && codes.length) {
+      couponInfo = await CartDao.reserveCouponsWithTransaction(connection, {
+        couponCodes: codes,
         userId,
         deliveryMethod,
         hasPackages,
-        cartTotals,
       });
     }
 
-    // 3. Process order: ONLY the first one (the paying order).
-    //    Remaining recurring orders are generated later from ordersubcriptions.allSheduleDates.
     const firstDate = scheduleDates[0];
-    const isEarliestDate = toDate(firstDate) === toDate(earliestPossibleDate);
 
-    const processOrderData = {
+    const po = await CartDao.createProcessOrderWithTransaction(connection, {
       orderId,
       paymentMethod: "Card",
       status: "Ordered",
@@ -203,6 +180,7 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       couponId: couponInfo ? couponInfo.couponId : null,
       couponType: couponInfo ? couponInfo.type : null,
       couponValue: couponInfo ? (parseFloat(couponValue) || 0) : 0,
+      coupons: couponInfo ? couponInfo.coupons : [],
       total: parseFloat(grandTotal) + parseFloat(discountAmount) || 0,
       fullTotal: parseFloat(grandTotal) || 0,
       discount: parseFloat(discountAmount) || 0,
@@ -210,51 +188,37 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
       amount: parseFloat(grandTotal),
       creditPaid,
       moneyPaid,
-      isPaid: 1,                       // payment is confirmed at this point
+      isPaid: 1,
       transactionId: paymentId,
       isPayingOrder: true,
       isConfirmed: computeIsConfirmed(firstDate),
-      generateQr: isEarliestDate,      // no QR unless date == EPSD
+      generateQr: toDate(firstDate) === toDate(earliestPossibleDate),
       sheduleDate: firstDate,
-    };
+    });
 
-    console.log("[PO insert]", processOrderData);
-
-    const po = await CartDao.createProcessOrderWithTransaction(connection, processOrderData);
-    const processOrderResults = [po];
-
-    // 4. Items for the first process order only
     await CartDao.saveOrderItemsWithTransaction(connection, orderId, po.insertId, cartItems);
 
-    // 4b. Recurring: one ordersubcriptions row holding every date
     if (isRecurring) {
-      await CartDao.createOrderSubscriptionWithTransaction(connection, {
-        orderId,
-        scheduleDates,
-      });
+      await CartDao.createOrderSubscriptionWithTransaction(connection, { orderId, scheduleDates });
     }
 
-    // 5. Credit bonus + deduction (once, only the credit portion). Row-locked.
     await CartDao.applyCreditLimitBonusIfEligible(connection, userId);
     const deduction = await CartDao.deductUserCreditWithTransaction(connection, userId, creditPaid);
 
     await commitTx(connection);
 
-    // 6. A voucher was used on this order -> send a random giveaway voucher.
-    //    Fire-and-forget, after the commit: an email failure never affects the order.
-    if (couponInfo && couponInfo.category === "Vouchers") {
+    if (couponInfo?.coupons.some((c) => c.category === "Vouchers")) {
       GiftVoucherService.sendGiftVoucherToUser(userId)
         .catch((e) => console.error("[PG] Gift voucher email failed:", e.message));
     }
 
-    // 7. Clear the cart only now that the order exists
     CartDao.clearCart(cartId).catch((e) =>
       console.warn("[PG] Could not clear cart after order placement:", e.message)
     );
 
     return {
       orderId,
-      invoiceNumber: processOrderResults[0]?.invNo || null,
+      invoiceNumber: po?.invNo || null,
       newBalance: deduction?.newBalance ?? null,
     };
   } catch (err) {
@@ -315,9 +279,6 @@ exports.initiatePayment = async (req, res) => {
       return res.status(401).json({ status: false, message: "Unauthorized. Please log in." });
     }
 
-    // ------------------------------------------------------------------
-    // 0. NEW: block ordering while the Polygon Wallet is negative
-    // ------------------------------------------------------------------
     const walletBalance = await UserDao.getCreditBalanceByUserId(userId);
     if (walletBalance < 0) {
       return res.status(403).json({
@@ -327,9 +288,6 @@ exports.initiatePayment = async (req, res) => {
       });
     }
 
-    // ------------------------------------------------------------------
-    // 1. Validate payload
-    // ------------------------------------------------------------------
     const { error, value } = createOrderValidationSchema.validate(req.body, {
       abortEarly: false,
       stripUnknown: true,
@@ -345,16 +303,8 @@ exports.initiatePayment = async (req, res) => {
       });
     }
 
-    const {
-      cartId,
-      checkoutDetails,
-      orderApp = "Marketplace",
-      isFinalizeImdt = 0,
-    } = value;
+    const { cartId, checkoutDetails, orderApp = "Marketplace", isFinalizeImdt = 0 } = value;
 
-    // ------------------------------------------------------------------
-    // 2. Verify cart ownership + availability + get items
-    // ------------------------------------------------------------------
     const cartExists = await CartDao.validateCart(cartId, userId);
     if (!cartExists) {
       return res.status(404).json({
@@ -377,15 +327,12 @@ exports.initiatePayment = async (req, res) => {
       return res.status(400).json({ status: false, message: "Your cart is empty." });
     }
 
-    // ------------------------------------------------------------------
-    // 3. Destructure + validate checkout details
-    // ------------------------------------------------------------------
     const {
       buildingType, houseNo, street, cityName, buildingNo, buildingName,
       flatNumber, floorNumber, deliveryMethod, title, phone1, fullName,
       centerId, deliveryDate, scheduleType, selectedDays = null,
       validPeriod = null, sheduleDate = null,
-      isCoupon = false, couponCode = null,
+      isCoupon = false, couponCode = null, couponCodes = [], couponValue = 0,
     } = checkoutDetails;
 
     if (!deliveryMethod || !title || !phone1 || !fullName) {
@@ -403,9 +350,7 @@ exports.initiatePayment = async (req, res) => {
         }
       } else if (buildingType === "house") {
         if (!houseNo || !street) {
-          return res.status(400).json({
-            error: "For house delivery, houseNo and street are required",
-          });
+          return res.status(400).json({ error: "For house delivery, houseNo and street are required" });
         }
       }
       if (!cityName) {
@@ -417,44 +362,34 @@ exports.initiatePayment = async (req, res) => {
       }
     }
 
-    // ------------------------------------------------------------------
-    // 3b. Coupon pre-check BEFORE the customer is sent to the gateway.
-    //     Read-only (no lock, no usedCount change). The real check + claim runs
-    //     when the order is actually placed (reserveCouponWithTransaction); this
-    //     just stops people paying for an order that would be rejected because
-    //     the coupon is already used up / already used by them / expired.
-    // ------------------------------------------------------------------
+    // Read-only coupon pre-check, before any money moves
     if (isCoupon) {
-      if (!String(couponCode || "").trim()) {
+      const codes = CartDao.readCouponCodes({ couponCodes, couponCode });
+      if (!codes.length) {
         return res.status(400).json({
           status: false,
           message: "Coupon code is required when a coupon is applied",
         });
       }
       try {
-        await CartDao.assertCouponUsableDao({
-          couponCode: String(couponCode).trim(),
+        const info = await CartDao.assertCouponsUsableDao({
+          couponCodes: codes,
           userId,
           deliveryMethod,
           hasPackages: cartItems.some((item) => item.itemType === "package"),
-          // live cart amounts, for the Fixed Amount vs order total rule
           cartTotals: await CartDao.getCartCouponTotalsDao(cartId),
         });
+        CartDao.assertCouponValue(info, couponValue);
       } catch (couponErr) {
-        if (couponErr.isCouponError) {
-          return res.status(400).json({
-            status: false,
-            code: couponErr.code || "COUPON_UNAVAILABLE",
-            message: couponErr.message,
-          });
-        }
-        throw couponErr;
+        if (!couponErr.isCouponError) throw couponErr;
+        return res.status(400).json({
+          status: false,
+          code: couponErr.code || "COUPON_UNAVAILABLE",
+          message: couponErr.message,
+        });
       }
     }
 
-    // ------------------------------------------------------------------
-    // 4. Schedule dates (validated NOW, stored in the payload for fulfilment)
-    // ------------------------------------------------------------------
     const isRecurring = (scheduleType || "One Time") !== "One Time";
     let scheduleDates;
     let scheduleWindow;
@@ -473,12 +408,6 @@ exports.initiatePayment = async (req, res) => {
 
     try {
       scheduleWindow = getScheduleWindow(oneTimePackages, buyerType);
-      console.log("[PG EP] Schedule window:", {
-        buyerType,
-        gapDays: scheduleWindow.gapDays,
-        earliestDate: scheduleWindow.earliestDate,
-      });
-
       scheduleDates = generateScheduleDates({
         scheduleType: scheduleType || "One Time",
         deliveryDate:
@@ -498,13 +427,9 @@ exports.initiatePayment = async (req, res) => {
       });
     }
 
-    // Stored so fulfilment can compute isConfirmed without re-reading the window
     const earliestPossibleDate = toDateStr(scheduleWindow?.earliestDate);
     const hasPackages = cartItems.some((item) => item.itemType === "package");
 
-    // ------------------------------------------------------------------
-    // 5. Pricing & amount payable calculation
-    // ------------------------------------------------------------------
     const grandTotal = parseFloat(value.grandTotal) || 0;
     const discountAmount = parseFloat(value.discountAmount) || 0;
     const deliveryCharge = parseFloat(value.deliveryCharge) || 0;
@@ -521,75 +446,43 @@ exports.initiatePayment = async (req, res) => {
       });
     }
 
-    // Sanity: creditPaid + moneyPaid must equal grandTotal
     const combinedPaid = Math.round((creditPaid + moneyPaid) * 100) / 100;
-    const roundedGrandTotal = Math.round(grandTotal * 100) / 100;
-    if (Math.abs(combinedPaid - roundedGrandTotal) > 0.01) {
+    if (Math.abs(combinedPaid - Math.round(grandTotal * 100) / 100) > 0.01) {
       return res.status(400).json({
         status: false,
         message: "creditPaid and moneyPaid must add up to the grand total",
       });
     }
 
-    // ------------------------------------------------------------------
-    // 5b. Read-only credit check (the real deduction happens after payment,
-    //     inside placeOrderAfterPayment, with a row lock)
-    // ------------------------------------------------------------------
     if (creditPaid > 0) {
       const balance = await UserDao.getCreditBalanceByUserId(userId);
       if (creditPaid > balance) {
-        return res.status(400).json({
-          status: false,
-          message: "Insufficient credit balance",
-        });
+        return res.status(400).json({ status: false, message: "Insufficient credit balance" });
       }
     }
 
-    // ------------------------------------------------------------------
-    // 6. Customer profile for gateway pre-fill + "keep this card" offer
-    // ------------------------------------------------------------------
     const userProfile = (await PGdao.getUserProfile(userId)) || {};
-
     const customer = {
       firstName: userProfile.firstName || "Customer",
       lastName: userProfile.lastName || "",
       email: userProfile.email || "customer@govimart.lk",
       phone: checkoutDetails.phone1 || userProfile.phoneNumber || "",
     };
-
-    let offerSaveCard = false;
-    if (userProfile.email) {
-      try {
-        const existingCard = await findActiveCard(userProfile.email);
-        offerSaveCard = !existingCard;
-      } catch (cardErr) {
-        console.warn("[PG EP] Saved card lookup failed, skipping save offer:", cardErr.message);
-      }
-    }
     const saveCard = Boolean(userProfile.email);
 
-    // ------------------------------------------------------------------
-    // 7. Generate reference (used for gateway + pending session)
-    // ------------------------------------------------------------------
     const reference = `ORD_${userId}_${Date.now()}`;
     const strategy = paymentGatewayFactory.getGateway("payments_lk");
-
-    // Allowed by the Joi schema now; req.body is kept as a safety net
     const useSavedCard = value.useSavedCard === true || req.body?.useSavedCard === true;
 
-    // ------------------------------------------------------------------
-    // 8. Pending checkout payload: everything needed to place the order later
-    //    (checkoutDetails.isCoupon / couponCode travel inside ...value)
-    // ------------------------------------------------------------------
     const finalPayload = {
       ...value,
       orderApp,
       isFinalizeImdt,
       userId,
       cartId,
-      cartItems,            // snapshot, so cart edits during payment don't matter
+      cartItems,
       scheduleDates,
-      earliestPossibleDate, // used for isConfirmed at fulfilment
+      earliestPossibleDate,
       hasPackages,
       isRecurring,
       grandTotal,
@@ -601,11 +494,7 @@ exports.initiatePayment = async (req, res) => {
       reference,
     };
 
-    // ------------------------------------------------------------------
-    // 9a. PAY WITH SAVED CARD (no redirect)
-    // ------------------------------------------------------------------
     if (useSavedCard) {
-      // The card id comes from the gateway lookup for THIS user's email, never from the client
       const card = userProfile.email ? await findActiveCard(userProfile.email) : null;
       if (!card) {
         return res.status(409).json({
@@ -615,7 +504,6 @@ exports.initiatePayment = async (req, res) => {
         });
       }
 
-      // Expired card: the bank would decline it, so fail early
       if (card.expiry?.month && card.expiry?.year) {
         const y = card.expiry.year < 100 ? 2000 + card.expiry.year : card.expiry.year;
         const now = new Date();
@@ -631,8 +519,6 @@ exports.initiatePayment = async (req, res) => {
         }
       }
 
-      // Save FIRST: the payment.succeeded webhook looks this session up by reference,
-      // and it can arrive before the charge call returns
       await PGdao.savePendingCheckout(reference, userId, cartId, finalPayload, moneyPaid, null);
 
       let payment;
@@ -644,10 +530,7 @@ exports.initiatePayment = async (req, res) => {
           reference,
         });
       } catch (chargeErr) {
-        console.error("[PG EP] Saved card charge failed:", {
-          reference,
-          reason: chargeErr?.reason,
-        });
+        console.error("[PG EP] Saved card charge failed:", { reference, reason: chargeErr?.reason });
         await PGdao.updatePendingCheckoutStatus(reference, "FAILED");
 
         const permanent = chargeErr?.reason === "card_not_reusable";
@@ -660,29 +543,17 @@ exports.initiatePayment = async (req, res) => {
         });
       }
 
-      console.log("[PG EP] Saved card charge result:", { status: payment?.status });
-
-      // Remember the payment id so order-status can check it without a webhook
       if (payment?.id) {
         await PGdao.setPendingSessionId(reference, `PAY:${payment.id}`);
       }
 
-      // Usually "processing": the webhook or order-status finalises the order
       return res.status(200).json({
         status: true,
         message: "Saved card charge started",
-        data: {
-          reference,
-          amount: moneyPaid,
-          currency: "LKR",
-          mode: "saved_card",
-        },
+        data: { reference, amount: moneyPaid, currency: "LKR", mode: "saved_card" },
       });
     }
 
-    // ------------------------------------------------------------------
-    // 9b. HOSTED CHECKOUT (pay with another card)
-    // ------------------------------------------------------------------
     const clientOrigin =
       req.get("origin") ||
       (req.get("referer") ? new URL(req.get("referer")).origin : null) ||
@@ -701,7 +572,6 @@ exports.initiatePayment = async (req, res) => {
       });
     } catch (gatewayErr) {
       console.error("[PG EP] Gateway initiate failed:", gatewayErr);
-      // Nothing was written to the DB, so the user can simply retry
       return res.status(502).json({
         status: false,
         message: "Failed to initialize payment session. Please try again.",
@@ -709,18 +579,9 @@ exports.initiatePayment = async (req, res) => {
     }
 
     await PGdao.savePendingCheckout(
-      reference,
-      userId,
-      cartId,
-      finalPayload,
-      moneyPaid,
-      session.sessionId
+      reference, userId, cartId, finalPayload, moneyPaid, session.sessionId
     );
 
-    // ------------------------------------------------------------------
-    // 10. Respond. No orderId yet: the frontend return page polls
-    //     GET /order-status/:reference for orderId + invoiceNumber.
-    // ------------------------------------------------------------------
     return res.status(200).json({
       status: true,
       message: "Payments.lk checkout session initialized successfully",

@@ -1,8 +1,8 @@
 const Joi = require('joi');
 
 exports.couponValidationSchema = Joi.object({
-    coupon: Joi.string().required(),
-    deliveryMethod: Joi.string().required()
+    coupons: Joi.array().items(Joi.string().trim().uppercase().max(25)).min(1).max(5).required(),
+    deliveryMethod: Joi.string().required(),
 });
 
 // Validates the nested checkoutDetails object sent as part of createOrder
@@ -104,6 +104,7 @@ const checkoutDetailsSchema = Joi.object({
     isCoupon: Joi.boolean().default(false),
     couponValue: Joi.number().min(0).default(0),
     couponCode: Joi.string().allow('', null),
+    couponCodes: Joi.array().items(Joi.string().trim().uppercase().max(25)).max(5).default([]),
     couponType: Joi.string().valid('Free Delivery', 'Free Delivary', 'Percentage', 'Fixed Amount', null).allow('', null),
 
     // Geo
