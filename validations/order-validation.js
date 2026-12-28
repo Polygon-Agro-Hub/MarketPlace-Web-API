@@ -1,8 +1,8 @@
 const Joi = require('joi');
 
 exports.couponValidationSchema = Joi.object({
-    coupons: Joi.array().items(Joi.string().trim().uppercase().max(25)).min(1).max(5).required(),
-    deliveryMethod: Joi.string().required(),
+    coupon: Joi.string().required(),
+    deliveryMethod: Joi.string().required()
 });
 
 // Validates the nested checkoutDetails object sent as part of createOrder

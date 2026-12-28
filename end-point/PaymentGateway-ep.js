@@ -1295,10 +1295,11 @@ const isExpired = (card) => {
 exports.getWallet = async (req, res) => {
   try {
     const userId = req.user?.userId || req.user?.id;
-    const [balance, transactions, profile] = await Promise.all([
+    const [balance, transactions, profile, subscriptionAllocation] = await Promise.all([
       WalletDao.getBalance(userId),
       WalletDao.getTransactions(userId),
       PGdao.getUserProfile(userId),
+      WalletDao.getSubscriptionAllocations(userId),
     ]);
 
     let savedCard = null;
@@ -1310,7 +1311,7 @@ exports.getWallet = async (req, res) => {
         console.warn("[Wallet] Saved card lookup failed:", cardErr.message);
       }
     }
-    return res.status(200).json({ status: true, data: { balance, transactions, savedCard } });
+    return res.status(200).json({ status: true, data: { balance, transactions, savedCard, subscriptionAllocation } });
   } catch (err) {
     console.error("[Wallet] get failed:", err);
     return res.status(500).json({ status: false, message: "Failed to load wallet" });

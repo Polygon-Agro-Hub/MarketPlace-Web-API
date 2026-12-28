@@ -479,6 +479,7 @@ exports.getCartDetails = async (req, res) => {
 // ruccuring option for order placement
 
 exports.createOrder = (req, res) => {
+  console.log("createOrder called with body:", req.body);
   return new Promise(async (resolve) => {
     const { error, value } = createOrderValidationSchema.validate(req.body, {
       abortEarly: false,
