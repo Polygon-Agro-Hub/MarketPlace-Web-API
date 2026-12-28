@@ -92,10 +92,13 @@ exports.getSubscriptionAllocations = (userId) =>
     };
   });
 
-// One payment may have 2 rows: return them as one (total amount, final balance)
 exports.getByReference = (reference) =>
   withConn(async (c) => {
-    const rows = await q(c, "SELECT * FROM wallettransaction WHERE reference = ? ORDER BY id", [reference]);
+    const rows = await q(
+      c,
+      "SELECT * FROM wallettransaction WHERE reference IN (?, ?) ORDER BY id",
+      [reference, `${reference}_R`]
+    );
     if (!rows.length) return null;
     return {
       ...rows[0],
@@ -130,56 +133,47 @@ exports.markStatus = (reference, status) =>
  */
 exports.settleClear = ({ reference, userId, paymentId, paidAmount }) =>
   withTx(async (conn) => {
-    const rows = await q(
-      conn,
-      "SELECT * FROM wallettransaction WHERE reference = ? ORDER BY id FOR UPDATE",
-      [reference]
-    );
-    const tx = rows[0];
+    const [tx] = await q(conn, "SELECT * FROM wallettransaction WHERE reference = ? FOR UPDATE", [reference]);
     if (!tx) throw codedError("NOT_FOUND", `No wallet transaction for ${reference}`);
     if (String(tx.userId) !== String(userId)) throw codedError("USER_MISMATCH", "Wallet payment user mismatch");
 
-    if (tx.status === "SUCCEEDED") {
-      return { newBalance: Number(rows[rows.length - 1].balanceAfter), alreadySettled: true };
-    }
-    if (Math.abs(Number(tx.amount) - Number(paidAmount)) > 0.01) {
+    const [user] = await q(conn, "SELECT creditBalance FROM marketplaceusers WHERE id = ? FOR UPDATE", [userId]);
+    if (!user) throw codedError("NOT_FOUND", "User not found");
+    const before = Number(user.creditBalance) || 0;
+
+    // Already processed: don't add the money twice
+    if (tx.status === "SUCCEEDED") return { newBalance: before, alreadySettled: true };
+
+    const paid = Number(tx.amount);
+    if (Math.abs(paid - Number(paidAmount)) > 0.01) {
       throw codedError("AMOUNT_MISMATCH", `Expected ${tx.amount}, gateway reported ${paidAmount}`);
     }
 
-    const [user] = await q(conn, "SELECT creditBalance FROM marketplaceusers WHERE id = ? FOR UPDATE", [userId]);
-    if (!user) throw codedError("NOT_FOUND", "User not found");
-
-    const before = Number(user.creditBalance) || 0;
-    const paid = Number(tx.amount);
     const clear = round2(Math.min(paid, Math.max(0, -before)));
     const recharge = round2(paid - clear);
+    const after = round2(before + paid);
 
-    const parts = [];
-    if (clear > 0) parts.push({ type: "CLEAR_NEGATIVE", amount: clear });
-    if (recharge > 0) parts.push({ type: "RECHARGE_BALANCE", amount: recharge });
+    // Row 1: the existing pending row
+    const firstType = clear > 0 ? "CLEAR_NEGATIVE" : "RECHARGE_BALANCE";
+    const firstAmount = clear > 0 ? clear : recharge;
+    await q(
+      conn,
+      `UPDATE wallettransaction SET type = ?, amount = ?, status = 'SUCCEEDED',
+              transactionId = ?, balanceBefore = ?, balanceAfter = ? WHERE id = ?`,
+      [firstType, firstAmount, paymentId || null, before, round2(before + firstAmount), tx.id]
+    );
 
-    let balance = before;
-    for (const [i, part] of parts.entries()) {
-      const after = round2(balance + part.amount);
-      if (i === 0) {
-        await q(
-          conn,
-          `UPDATE wallettransaction SET type = ?, amount = ?, status = 'SUCCEEDED',
-                  transactionId = ?, balanceBefore = ?, balanceAfter = ? WHERE id = ?`,
-          [part.type, part.amount, paymentId || null, balance, after, tx.id]
-        );
-      } else {
-        await q(
-          conn,
-          `INSERT INTO wallettransaction
-             (userId, reference, checkoutId, type, status, transactionId, amount, balanceBefore, balanceAfter)
-           VALUES (?, ?, ?, ?, 'SUCCEEDED', ?, ?, ?, ?)`,
-          [userId, reference, tx.checkoutId, part.type, paymentId || null, part.amount, balance, after]
-        );
-      }
-      balance = after;
+    // Row 2: only when the payment clears the debt AND tops up
+    if (clear > 0 && recharge > 0) {
+      await q(
+        conn,
+        `INSERT INTO wallettransaction
+           (userId, reference, type, status, amount, balanceBefore, balanceAfter)
+         VALUES (?, ?, 'RECHARGE_BALANCE', 'SUCCEEDED', ?, ?, ?)`,
+        [userId, `${reference}_R`, recharge, round2(before + clear), after]
+      );
     }
 
-    await q(conn, "UPDATE marketplaceusers SET creditBalance = ? WHERE id = ?", [balance, userId]);
-    return { newBalance: balance, alreadySettled: false };
+    await q(conn, "UPDATE marketplaceusers SET creditBalance = ? WHERE id = ?", [after, userId]);
+    return { newBalance: after, alreadySettled: false };
   });
