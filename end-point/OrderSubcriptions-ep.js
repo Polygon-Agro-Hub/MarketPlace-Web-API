@@ -71,6 +71,49 @@ const validateBody = (schema, body) => {
   return value;
 };
 
+const loadPackageContent = async (packageId) => {
+  const [types, products] = await Promise.all([
+    ProductDao.getPackageDetailsDao(packageId),
+    ProductDao.getPackageMarketplaceItemsDao(packageId),
+  ]);
+  const productsByType = {};
+  products.forEach((row) => {
+    (productsByType[row.productTypeId] ||= []).push({
+      id: row.marketplaceItemId,
+      name: row.name,
+      quantity: parseFloat(row.quantity) || 0,
+      isEnable: row.isEnable,
+    });
+  });
+  return types.map((t) => ({
+    productTypeId: t.productTypeId,
+    displayName: t.name,
+    quantity: t.quantity,
+    marketplaceItems: productsByType[t.productTypeId] || [],
+  }));
+};
+
+const loadSubscriptionAddons = async (mainPackageId) => {
+  const addons = await SubscriptionDao.getSubscriptionAddonsDao(mainPackageId);
+  const ids = addons.map((a) => a.id);
+  const [contents, savings] = await Promise.all([
+    Promise.all(ids.map((id) => loadPackageContent(id))),
+    SubscriptionDao.getPackagesSavingsDao(ids),
+  ]);
+  const savingsById = new Map(savings.map((s) => [s.packageId, round2(Number(s.savings) || 0)]));
+  return addons.map((a, i) => ({
+    id: a.id,
+    displayName: a.displayName,
+    image: a.image,
+    description: a.description,
+    quarterlyPrice: round2(Number(a.quarterlyPrice) || 0),
+    halfYearPrice: round2(Number(a.halfYearPrice) || 0),
+    annualPrice: round2(Number(a.annualPrice) || 0),
+    savings: Math.max(savingsById.get(a.id) || 0, 0),
+    items: contents[i],
+  }));
+};
+
 const prepareSubscriptionOrder = async (userId, value) => {
   const {
     packageId, preferredDay, timeSlot, orderDates, lastSheduleDate, address,
@@ -100,7 +143,28 @@ const prepareSubscriptionOrder = async (userId, value) => {
   if (packagePrice <= 0) {
     throw new SubscriptionError(400, "This subscription plan is not available for this package", "PLAN_UNAVAILABLE");
   }
-  const planTotal = round2(packagePrice * deliveries);
+
+  const priceColumn = PLAN_PRICE_COLUMN_BY_DELIVERIES[deliveries];
+  const addonIds = value.addonPackageIds || [];
+  let addons = [];
+  if (addonIds.length) {
+    const available = await loadSubscriptionAddons(pkg.id);
+    addons = addonIds.map((id) => {
+      const addon = available.find((a) => a.id === id);
+      if (!addon) {
+        throw new SubscriptionError(409, "An add-on package is no longer available. Please review your order.", "ADDON_UNAVAILABLE", { addonPackageId: id });
+      }
+      const price = round2(Number(addon[priceColumn]) || 0);
+      if (price <= 0) {
+        throw new SubscriptionError(409, `${addon.displayName} is not available for this subscription plan.`, "ADDON_UNAVAILABLE", { addonPackageId: id });
+      }
+      return { packageId: addon.id, displayName: addon.displayName, price };
+    });
+  }
+  const addonPricePerDelivery = round2(addons.reduce((sum, a) => sum + a.price, 0));
+
+  const orderPrice = round2(packagePrice + addonPricePerDelivery);
+  const planTotal = round2(orderPrice * deliveries);
 
   if (!sameAmount(pricePerDelivery, packagePrice) || !sameAmount(grandTotal, planTotal)) {
     throw new SubscriptionError(409, "The package price has changed. Please review your order.", "PRICE_CHANGED", {
@@ -169,6 +233,8 @@ const prepareSubscriptionOrder = async (userId, value) => {
     lastSheduleDate,
     deliveries,
     packagePrice,
+    addons,
+    orderPrice,
     grandTotal: planTotal,
     creditPaid,
     moneyPaid,
@@ -188,6 +254,8 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
     packagePrice, grandTotal, creditPaid, moneyPaid, companycenterId, address,
     earliestPossibleDate,
   } = prepared;
+  const addons = prepared.addons || [];
+  const orderPrice = round2(Number(prepared.orderPrice) || packagePrice);
 
   const isConfirmed = !!earliestPossibleDate && orderDates[0] === earliestPossibleDate ? 1 : 0;
 
@@ -244,19 +312,19 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       address.buildingType
     );
 
-    const orderCreditPaid = grandTotal > 0 ? round2(packagePrice * (creditPaid / grandTotal)) : 0;
-    const orderMoneyPaid = round2(packagePrice - orderCreditPaid);
+    const orderCreditPaid = grandTotal > 0 ? round2(orderPrice * (creditPaid / grandTotal)) : 0;
+    const orderMoneyPaid = round2(orderPrice - orderCreditPaid);
 
     const processOrder = await SubscriptionDao.createSubscriptionProcessOrderWithTransaction(connection, {
       orderId,
       transactionId: paymentId,
-      amount: packagePrice,
+      amount: orderPrice,
       creditPaid: orderCreditPaid,
       moneyPaid: orderMoneyPaid,
       sheduleDate: orderDates[0],
       isConfirmed,
-      total: packagePrice,
-      fullTotal: packagePrice,
+      total: orderPrice,
+      fullTotal: orderPrice,
       deliveryCharge: 0,
     });
 
@@ -264,14 +332,20 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       packageId,
       qty: 1,
     });
+    for (const addon of addons) {
+      await CartDao.saveOrderPackageWithTransaction(connection, processOrder.insertId, {
+        packageId: addon.packageId,
+        qty: 1,
+      });
+    }
 
     const subscriptionId = await SubscriptionDao.createOrderSubscriptionWithTransaction(connection, {
       orderId,
       lastSheduleDate: `${lastSheduleDate} 00:00:00`,
       allSheduleDates: orderDates, 
       allocatedAmount: grandTotal,
-      usedallocated: isConfirmed ? round2(grandTotal - packagePrice) : grandTotal,
-      packPrice: packagePrice,
+      usedallocated: isConfirmed ? round2(grandTotal - orderPrice) : grandTotal,
+      packPrice: orderPrice,
       ordCount: orderDates.length,
       remainOrdCount: orderDates.length - 1,
     });
@@ -616,6 +690,31 @@ exports.getSubscriptionOrderStatus = async (req, res) => {
     return notCompleted(pendingSession.status);
   } catch (err) {
     return sendError(res, err, "Failed to retrieve the subscription status");
+  }
+};
+
+exports.getSubscriptionPackageContent = async (req, res) => {
+  try {
+    const packageId = parseInt(req.params.packageId, 10);
+    if (!packageId || packageId <= 0) {
+      return res.status(400).json({ status: false, message: "Invalid package id" });
+    }
+    return res.status(200).json({ status: true, data: await loadPackageContent(packageId) });
+  } catch (err) {
+    return sendError(res, err, "Failed to load the package content");
+  }
+};
+
+exports.getSubscriptionAddons = async (req, res) => {
+  try {
+    const mainPackageId = parseInt(req.params.packageId, 10);
+    if (!mainPackageId || mainPackageId <= 0) {
+      return res.status(400).json({ status: false, message: "Invalid package id" });
+    }
+    const addons = await loadSubscriptionAddons(mainPackageId);
+    return res.status(200).json({ status: true, data: addons });
+  } catch (err) {
+    return sendError(res, err, "Failed to load add-on packages");
   }
 };
 
