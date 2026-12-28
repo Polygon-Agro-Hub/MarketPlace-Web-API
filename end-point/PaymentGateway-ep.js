@@ -1282,8 +1282,8 @@ exports.removeCard = async (req, res) => {
 
 /* ───────────── Polygon Wallet (NEW) ───────────── */
 
-const MIN_RECHARGE = 100;
-const MAX_RECHARGE = 1000000;
+const MIN_RECHARGE = 2; // keep in sync with the backend
+const MAX_RECHARGE = 100000;
 
 const isExpired = (card) => {
   if (!card.expiry?.month || !card.expiry?.year) return false;
