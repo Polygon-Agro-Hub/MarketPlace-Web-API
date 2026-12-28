@@ -26,8 +26,7 @@ exports.getSubscriptionAddonsDao = async (mainPackageId) => {
   return runQuery(
     collectionofficer,
     `
-      SELECT mp.id, mp.displayName, mp.image, mp.description,
-        mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice
+      SELECT mp.id, mp.displayName, mp.image, mp.description, mp.packageFee
       FROM packageaddon pa
       INNER JOIN marketplacepackages mp ON mp.id = pa.subId
       WHERE pa.mainId = ?
