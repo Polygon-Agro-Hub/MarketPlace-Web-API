@@ -207,8 +207,17 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
           FROM orderpackage op
           INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE op.orderId = po.id
+          WHERE op.orderId = po.id AND mp.useOfPack = 'Main'
         ) AS recurringPackageNames,
+        (
+          SELECT JSON_OBJECT(
+            'addonCount', COUNT(DISTINCT mp.displayName),
+            'addonFeeSum', SUM(mp.packageFee)
+          )
+          FROM orderpackage op
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE op.orderId = po.id AND mp.useOfPack <> 'Main'
+        ) AS addon,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -328,6 +337,7 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 packFee: order.packFee != null ? Number(order.packFee) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
+                addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 // Lets the web show the same total as the order details:
@@ -390,7 +400,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
   FROM processorders ppo
   INNER JOIN orderpackage op ON op.orderId = ppo.id
   INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-  WHERE ppo.orderId = o.id
+  WHERE ppo.orderId = o.id and mp.useOfPack = 'Main'
 ) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
@@ -1454,7 +1464,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
 
         const invoiceData = {
           invoiceNumber: invoice.invoiceNumber || `INV-${new Date(invoice.invoiceDate).getFullYear()}-${String(processOrderId).padStart(3, '0')}`,
-           ordType: invoice.ordType || null,
+          ordType: invoice.ordType || null,
           invoiceDate: invoice.invoiceDate || 'N/A',
           scheduledDate: invoice.scheduledDate || 'N/A',
           deliveryMethod: formattedDeliveryMethod,
@@ -3040,7 +3050,7 @@ const getPauseSummaryDao = async (orderId) => {
   const nextOrderDate = pausedUntilEnd
     ? null
     : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-        .find((d) => !pausedSet.has(d)) || null;
+      .find((d) => !pausedSet.has(d)) || null;
 
   return { nextOrderDate, pausedUntilEnd };
 };
@@ -3157,7 +3167,7 @@ const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
 
     await conn.query(
       `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
-      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount ]
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount]
     );
 
     await conn.query(
@@ -3198,9 +3208,9 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
-   pauseSubscriptionDao,
-   hasPausedDates,
-   cancelSubscriptionByOrderId,
+  pauseSubscriptionDao,
+  hasPausedDates,
+  cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
   getPauseSummaryDao
 };
