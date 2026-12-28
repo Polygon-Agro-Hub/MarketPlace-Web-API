@@ -106,9 +106,7 @@ const loadSubscriptionAddons = async (mainPackageId) => {
     displayName: a.displayName,
     image: a.image,
     description: a.description,
-    quarterlyPrice: round2(Number(a.quarterlyPrice) || 0),
-    halfYearPrice: round2(Number(a.halfYearPrice) || 0),
-    annualPrice: round2(Number(a.annualPrice) || 0),
+    packageFee: round2(Number(a.packageFee) || 0),
     savings: Math.max(savingsById.get(a.id) || 0, 0),
     items: contents[i],
   }));
@@ -144,7 +142,6 @@ const prepareSubscriptionOrder = async (userId, value) => {
     throw new SubscriptionError(400, "This subscription plan is not available for this package", "PLAN_UNAVAILABLE");
   }
 
-  const priceColumn = PLAN_PRICE_COLUMN_BY_DELIVERIES[deliveries];
   const addonIds = value.addonPackageIds || [];
   let addons = [];
   if (addonIds.length) {
@@ -154,9 +151,9 @@ const prepareSubscriptionOrder = async (userId, value) => {
       if (!addon) {
         throw new SubscriptionError(409, "An add-on package is no longer available. Please review your order.", "ADDON_UNAVAILABLE", { addonPackageId: id });
       }
-      const price = round2(Number(addon[priceColumn]) || 0);
+      const price = addon.packageFee;
       if (price <= 0) {
-        throw new SubscriptionError(409, `${addon.displayName} is not available for this subscription plan.`, "ADDON_UNAVAILABLE", { addonPackageId: id });
+        throw new SubscriptionError(409, `${addon.displayName} is not available right now.`, "ADDON_UNAVAILABLE", { addonPackageId: id });
       }
       return { packageId: addon.id, displayName: addon.displayName, price };
     });
