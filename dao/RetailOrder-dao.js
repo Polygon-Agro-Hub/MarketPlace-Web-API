@@ -1626,53 +1626,6 @@ const formatBillingInfo = (billingInfo) => {
   };
 };
 
-const getCouponDetailsDao = async (coupon) => {
-  const code = String(coupon || "").trim().toUpperCase();
-  const [rows] = await collectionofficer.promise().query(
-    `SELECT *,
-          DATE_FORMAT(startDate, '%Y-%m-%d') AS startDay,
-          DATE_FORMAT(endDate,   '%Y-%m-%d') AS endDay
-     FROM coupon WHERE code = ? LIMIT 1`,
-    [String(coupon || "").trim().toUpperCase()]
-  );
-  return rows[0] || null;
-};
-
-const getCouponUsageDao = (couponId, userId) => {
-  return new Promise((resolve, reject) => {
-    const sql = `
-      SELECT
-        -- total redemptions of this coupon (all users)
-        (SELECT COUNT(*)
-           FROM processorders po
-          WHERE po.couponId = ?) AS totalUsed,
-
-        -- redemptions by this user (matched by userId OR same email)
-        (SELECT COUNT(*)
-           FROM processorders po
-           JOIN orders o ON o.id = po.orderId
-           JOIN marketplaceusers u ON u.id = o.userId
-          WHERE po.couponId = ?
-            AND (
-              u.id = ?
-              OR (u.email IS NOT NULL
-                  AND u.email = (SELECT email FROM marketplaceusers WHERE id = ?))
-            )) AS userUsed
-    `;
-    collectionofficer.query(
-      sql,
-      [couponId, couponId, userId, userId],
-      (err, results) => {
-        if (err) return reject(new Error("Database error: " + err.message));
-        resolve({
-          totalUsed: Number(results[0]?.totalUsed) || 0,
-          userUsed: Number(results[0]?.userUsed) || 0,
-        });
-      }
-    );
-  });
-};
-
 
 const getAvailablePromosDao = async (today) => {
   const [rows] = await collectionofficer.promise().query(
@@ -1691,14 +1644,16 @@ const getAvailablePromosDao = async (today) => {
   return rows;
 };
 
-// Coupon ids this user already used (same id OR same email, like getCouponUsageDao)
 const getUserUsedCouponIdsDao = async (userId) => {
   const [rows] = await collectionofficer.promise().query(
-    `SELECT DISTINCT po.couponId
-       FROM processorders po
+    `SELECT DISTINCT used.couponId
+       FROM (SELECT id AS processOrderId, couponId FROM processorders
+             UNION
+             SELECT orderId, couponId FROM ordercoupon) used
+       JOIN processorders po ON po.id = used.processOrderId
        JOIN orders o ON o.id = po.orderId
        JOIN marketplaceusers u ON u.id = o.userId
-      WHERE po.couponId IS NOT NULL
+      WHERE used.couponId IS NOT NULL
         AND (
           u.id = ?
           OR (u.email IS NOT NULL
@@ -3188,7 +3143,6 @@ module.exports = {
   getOrderPackageDetailsDao, // Include the existing function
   getOrderAdditionalItemsDao,
   getLastAddress,
-  getCouponDetailsDao,
   getLatestOrderAddress,
   getSavedAddressesByCustomerId,
   getOrderConfirmationDao,
@@ -3204,7 +3158,6 @@ module.exports = {
   saveUpdatedOrderPrices,
   getOrderComplaintDao,
   getComplaintImagesDao,
-  getCouponUsageDao,
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
