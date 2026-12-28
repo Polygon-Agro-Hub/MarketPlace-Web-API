@@ -679,7 +679,11 @@ const handleCardVerification = (event) => {
 const handleCreditPayment = async (event, creditPayment) => {
   if (!event.isPaid) {
     if (isFailureEvent(event)) {
-      await WalletDao.markStatus(event.reference, toFailureStatus(event));
+      const tx = await WalletDao.getByReference(event.reference);
+      const savedCard = String(tx?.checkoutId || "").startsWith("PAY:");
+      if (tx && (savedCard || event.eventType === "checkout.expired")) {
+        await WalletDao.markStatus(event.reference, toFailureStatus(event));
+      }
     }
     return reply();
   }
@@ -800,8 +804,13 @@ const handleOrderPaid = async (event) => {
 };
 
 const handleOrderFailed = async (event) => {
-  console.log(`[PG Webhook] Payment failed or expired for reference ${event.reference}`);
-  await PGdao.updatePendingCheckoutStatus(event.reference, toFailureStatus(event));
+  const session = await PGdao.getPendingCheckout(event.reference);
+  if (!session || session.status !== "PENDING") return reply();
+
+  const savedCard = String(session.sessionId || "").startsWith("PAY:");
+  if (savedCard || event.eventType === "checkout.expired") {
+    await PGdao.updatePendingCheckoutStatus(event.reference, toFailureStatus(event));
+  }
   return reply();
 };
 
@@ -848,7 +857,7 @@ exports.handleWebhook = async (req, res) => {
     const { eventType, reference, paymentId, amount, isPaid } = event;
     console.log("[PG Webhook] Verified event:", { eventType, reference, paymentId, amount, isPaid });
 
-    eventId = paymentId || `${eventType}_${reference}`;
+    eventId = `${eventType}_${paymentId || reference}`;
     if (markPaymentProcessed(eventId)) {
       console.log(`[PG Webhook] Duplicate webhook skipped for event ID: ${eventId}`);
       return res.status(200).json({ received: true, duplicate: true });
