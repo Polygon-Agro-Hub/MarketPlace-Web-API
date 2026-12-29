@@ -207,8 +207,17 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
           FROM orderpackage op
           INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE op.orderId = po.id
+          WHERE op.orderId = po.id AND mp.useOfPack = 'Main'
         ) AS recurringPackageNames,
+        (
+          SELECT JSON_OBJECT(
+            'addonCount', COUNT(DISTINCT mp.displayName),
+            'addonFeeSum', SUM(mp.packageFee)
+          )
+          FROM orderpackage op
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE op.orderId = po.id AND mp.useOfPack <> 'Main'
+        ) AS addon,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -328,6 +337,7 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 packFee: order.packFee != null ? Number(order.packFee) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
+                addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
                 // Lets the web show the same total as the order details:
@@ -390,7 +400,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
   FROM processorders ppo
   INNER JOIN orderpackage op ON op.orderId = ppo.id
   INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-  WHERE ppo.orderId = o.id
+  WHERE ppo.orderId = o.id and mp.useOfPack = 'Main'
 ) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
@@ -1454,7 +1464,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
 
         const invoiceData = {
           invoiceNumber: invoice.invoiceNumber || `INV-${new Date(invoice.invoiceDate).getFullYear()}-${String(processOrderId).padStart(3, '0')}`,
-           ordType: invoice.ordType || null,
+          ordType: invoice.ordType || null,
           invoiceDate: invoice.invoiceDate || 'N/A',
           scheduledDate: invoice.scheduledDate || 'N/A',
           deliveryMethod: formattedDeliveryMethod,
@@ -1670,6 +1680,30 @@ const DASH_RETAIL_SERVICE_FEE = 180;
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
 
+const findSameDayConfirmedOrder = async (queryable, processOrderId) => {
+  const [rows] = await queryable.query(
+    `
+    SELECT o2.ordType
+    FROM processorders po
+    INNER JOIN orders o ON o.id = po.orderId
+    INNER JOIN orders o2 ON o2.userId = o.userId
+    INNER JOIN processorders po2 ON po2.orderId = o2.id
+    WHERE po.id = ?
+      AND o.ordType = 'Regular'
+      AND o.sheduleType = 'One Time'
+      AND LOWER(COALESCE(o.delivaryMethod, '')) <> 'pickup'
+      AND po2.id <> po.id
+      AND DATE(po2.sheduleDate) = DATE(po.sheduleDate)
+      AND po2.status = 'Ordered'
+      AND COALESCE(po2.isConfirmed, 0) = 1
+    ORDER BY (o2.ordType = 'Subscription') DESC, po2.id ASC
+    LIMIT 1
+    `,
+    [processOrderId]
+  );
+  return rows.length ? rows[0].ordType || "Regular" : null;
+};
+
 const getOrderConfirmationDao = async (processOrderId, userId, buyerType, options = {}) => {
   if (!processOrderId || !userId) {
     throw new Error("Invalid processOrderId or userId");
@@ -1816,9 +1850,14 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
   const packagesTotal = round2(packages.reduce((s, p) => s + p.price, 0));
   const alaCarteTotal = round2(additionalItems.reduce((s, i) => s + i.amount, 0));
   const couponDiscount = order.isCoupon && !isFreeDelivery ? round2(toNum(order.couponValue)) : 0;
-  const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(order.deliveryCharge));
+  const baseDeliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(order.deliveryCharge));
+  const sameDayOrderType =
+    !isSubscription && baseDeliveryFee > 0
+      ? await findSameDayConfirmedOrder(db, processOrderId)
+      : null;
+  const deliveryFee = sameDayOrderType ? 0 : baseDeliveryFee;
 
-  // ✅ SERVICE FEE (Dash only)
+  // SERVICE FEE (Dash only)
   const isDashOrder = (order.orderApp || "").trim().toLowerCase() === "dash";
   const isWholesale = (buyerType || "").trim().toLowerCase() === "wholesale";
 
@@ -1827,8 +1866,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     serviceFee = isWholesale ? 0 : DASH_RETAIL_SERVICE_FEE; // Dash Retail = 180, Dash Wholesale = 0
   }
 
-  // ✅ Include serviceFee in currentSubtotal (Math fix)
-  const currentSubtotal = round2(packagesTotal + alaCarteTotal + deliveryFee + serviceFee);
+  const currentSubtotal = round2(packagesTotal + alaCarteTotal + baseDeliveryFee + serviceFee);
 
   const total = Math.max(
     round2(packagesTotal + alaCarteTotal - itemDiscountTotal - couponDiscount + deliveryFee + serviceFee),
@@ -1931,6 +1969,10 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     ...(discount > 0 && { discount }),
     ...(couponDiscount > 0 && { couponDiscount }),
     ...(!isPickup && { deliveryFee }),
+    ...(sameDayOrderType && {
+      deliveryFeeWaived: baseDeliveryFee,
+      freeDeliveryOrderType: sameDayOrderType === "Subscription" ? "subscription" : "regular",
+    }),
     ...(isDashOrder && { serviceFee }),
     ...(isFreeDelivery && { couponApplied: true }),
     total,
@@ -2512,7 +2554,12 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
 
   const isPickup = String(row.delivaryMethod || "").toLowerCase() === "pickup";
   const isFreeDelivery = !!row.isCoupon && /free\s*deliv/i.test(row.couponType || "");
-  const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
+  const baseDeliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
+  const waiveDelivery =
+    baseDeliveryFee > 0 &&
+    row.ordType !== "Subscription" &&
+    !!(await findSameDayConfirmedOrder(conn, processOrderId));
+  const deliveryFee = waiveDelivery ? 0 : baseDeliveryFee;
   const couponDiscount = row.isCoupon && !isFreeDelivery ? round2(toNum(row.couponValue)) : 0;
 
   // Dash retail orders carry a service fee that must stay in the stored total
@@ -2535,7 +2582,7 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   const fullTotal = Math.max(round2(total - discount), 0);
 
   await conn.query(
-    `UPDATE processorders SET total = ?, fullTotal = ?, discount = ? WHERE id = ?`,
+    `UPDATE processorders SET total = ?, fullTotal = ?, discount = ?${waiveDelivery ? ", deliveryCharge = 0" : ""} WHERE id = ?`,
     [total, fullTotal, discount, processOrderId]
   );
 
@@ -3003,7 +3050,7 @@ const getPauseSummaryDao = async (orderId) => {
   const nextOrderDate = pausedUntilEnd
     ? null
     : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-        .find((d) => !pausedSet.has(d)) || null;
+      .find((d) => !pausedSet.has(d)) || null;
 
   return { nextOrderDate, pausedUntilEnd };
 };
@@ -3120,7 +3167,7 @@ const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
 
     await conn.query(
       `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
-      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount ]
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount]
     );
 
     await conn.query(
@@ -3161,9 +3208,9 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
-   pauseSubscriptionDao,
-   hasPausedDates,
-   cancelSubscriptionByOrderId,
+  pauseSubscriptionDao,
+  hasPausedDates,
+  cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
   getPauseSummaryDao
 };
