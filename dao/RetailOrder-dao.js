@@ -485,6 +485,61 @@ const getRecurringScheduledPreviousOrdersDao = (userId, sourceOrderId) =>
     );
   });
 
+// Recurring order (Subscription or Regular): main packages + add-ons per delivery
+// (orderpackage rows of the first delivery). Add-on = packageFee x qty.
+// Main: Subscription = ordersubcriptions.packPrice, Regular = packageFee x qty.
+const getSubscriptionPackagesDao = (orderId) =>
+  new Promise((resolve, reject) => {
+    const sql = `
+      SELECT op.packageId, op.qty, mp.displayName, mp.useOfPack, mp.packageFee,
+             os.packPrice, o.ordType
+      FROM orders o
+      LEFT JOIN ordersubcriptions os ON os.orderId = o.id
+      INNER JOIN orderpackage op
+        ON op.orderId = (SELECT MIN(p.id) FROM processorders p WHERE p.orderId = o.id)
+      INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+      WHERE o.id = ?
+      ORDER BY (mp.useOfPack = 'Add-on'), op.id
+    `;
+
+    collectionofficer.query(sql, [orderId], (err, rows) => {
+      if (err) return reject(`Error fetching subscription packages: ${err}`);
+      if (!rows || !rows.length) return resolve({ packages: [], perDeliveryTotal: null });
+
+      const isAddon = (row) => row.useOfPack === 'Add-on';
+
+      const addons = rows.filter(isAddon).map((row) => {
+        const qty = parseInt(row.qty, 10) || 1;
+        return {
+          packageId: row.packageId,
+          name: row.displayName,
+          type: 'Add-on',
+          qty,
+          price: round2(toNum(row.packageFee) * qty),
+        };
+      });
+      const usePackPrice = rows[0].ordType === 'Subscription' && rows[0].packPrice !== null;
+      const mains = rows.filter((row) => !isAddon(row)).map((row, i) => {
+        const qty = parseInt(row.qty, 10) || 1;
+        return {
+          packageId: row.packageId,
+          name: row.displayName,
+          type: 'Main',
+          qty,
+          price: usePackPrice
+            ? (i === 0 ? round2(toNum(row.packPrice)) : 0)
+            : round2(toNum(row.packageFee) * qty),
+        };
+      });
+
+      const perDeliveryTotal = round2(
+        [...mains, ...addons].reduce((sum, p) => sum + p.price, 0)
+      );
+
+      resolve({ packages: [...mains, ...addons], perDeliveryTotal });
+    });
+  });
+
 const getOrderComplaintDao = (userId, orderId) =>
   new Promise((resolve, reject) => {
     const sql = `
@@ -1107,7 +1162,8 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        COALESCE(
+        mp.useOfPack,
+        IF(mp.useOfPack = 'Add-on', mp.packageFee, COALESCE(
                 (
                     SELECT os1.packPrice
                     FROM processorders p1
@@ -1118,7 +1174,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
                     LIMIT 1
                 ),
                 mp.packageFee
-            ) * op.qty AS productPrice,
+            )) * op.qty AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1126,7 +1182,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
       JOIN packagedetails pd ON mp.id = pd.packageId
       JOIN producttypes pt ON pd.productTypeId = pt.id
       WHERE op.orderId = ?
-      ORDER BY op.id
+      ORDER BY (mp.useOfPack = 'Add-on'), op.id
     `;
 
     collectionofficer.query(sql, [orderId], (err, results) => {
@@ -1144,6 +1200,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
           groupedPackages[key] = {
             packageId: row.packageId,
             displayName: row.displayName,
+            isAddon: row.useOfPack === 'Add-on',
             productPrice: parseFloat(row.productPrice || '0'),
             packageQty: parseInt(row.packageQty || '1'),
             products: []
@@ -1165,6 +1222,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
           packages.push({
             packageId: pack.packageId,
             displayName: pack.displayName,
+            isAddon: pack.isAddon,
             productPrice: `Rs. ${pack.productPrice.toFixed(2)}`,
             products: pack.products.map(p => ({
               typeName: p.typeName,
@@ -3186,6 +3244,7 @@ module.exports = {
   getRetailOrderHistoryDao,
   getRecurringOrderDetailsDao,
   getRecurringScheduledPreviousOrdersDao,
+  getSubscriptionPackagesDao,
   getRetailOrderInvoiceByOrderIdDao,
   getOrderPackageDetailsDao, // Include the existing function
   getOrderAdditionalItemsDao,
