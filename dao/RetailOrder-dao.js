@@ -2088,7 +2088,7 @@ const POPUP_UTC_OFFSET = "+05:30";
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
 // true = popup open all day.
-const POPUP_IGNORE_TIME_WINDOW = false;
+const POPUP_IGNORE_TIME_WINDOW = true;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;
@@ -2274,9 +2274,6 @@ const insertSubscriptionDeliveryProcessOrder = async (
 
   if (!isSubscription) {
     try {
-      // Later recurring delivery (confirm or cancel): not paid yet -> isPaid / amount /
-      // creditPaid / moneyPaid = 0, no coupon (the 1st order's coupon doesn't apply here).
-      // total / fullTotal / discount are calculated next (same as confirm).
       const [result] = await conn.query(
         `
           INSERT INTO processorders (
