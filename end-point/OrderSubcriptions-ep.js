@@ -336,15 +336,20 @@ const placeSubscriptionOrder = async (prepared, paymentId = null) => {
       });
     }
 
+    const allocatedAmount = grandTotal;
+    const usedallocated = isConfirmed ? round2(grandTotal - orderPrice) : grandTotal;
+    const firstOrderUsed = usedallocated + 0.001 < allocatedAmount;
+
     const subscriptionId = await SubscriptionDao.createOrderSubscriptionWithTransaction(connection, {
       orderId,
       lastSheduleDate: `${lastSheduleDate} 00:00:00`,
-      allSheduleDates: orderDates, 
-      allocatedAmount: grandTotal,
-      usedallocated: isConfirmed ? round2(grandTotal - orderPrice) : grandTotal,
-      packPrice: orderPrice,
+      allSheduleDates: orderDates,
+      allocatedAmount,
+      usedallocated,
+      packPrice: packagePrice,   // main package only
+      allPackPrice: orderPrice,  // main + add-ons
       ordCount: orderDates.length,
-      remainOrdCount: orderDates.length - 1,
+      remainOrdCount: firstOrderUsed ? orderDates.length - 1 : orderDates.length,
     });
 
     const bonus = await CartDao.applyCreditLimitBonusIfEligible(connection, userId);

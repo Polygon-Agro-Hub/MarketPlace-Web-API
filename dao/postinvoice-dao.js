@@ -75,7 +75,8 @@ exports.getFamilyPackItemsDAO = (orderId) => {
         mp.id AS packageId,
         mp.displayName AS name,
         op.reviewValue,
-        COALESCE(
+        -- Add-on: its own packageFee. Main: subscription packPrice, else packageFee
+        IF(mp.useOfPack = 'Add-on', mp.packageFee, COALESCE(
                 (
                     SELECT os1.packPrice
                     FROM processorders p1
@@ -86,10 +87,11 @@ exports.getFamilyPackItemsDAO = (orderId) => {
                     LIMIT 1
                 ),
                 mp.packageFee
-            ) * op.qty AS amount
+            )) * op.qty AS amount
       FROM orderpackage op
       JOIN marketplacepackages mp ON op.packageId = mp.id
       WHERE op.orderId = ?
+      ORDER BY (mp.useOfPack = 'Add-on'), op.id
     `;
 
     collectionofficer.query(sql, [orderId], (err, results) => {

@@ -1335,7 +1335,8 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
             mp.displayName AS name,
             mp.packageFee AS unitPrice,
             op.qty AS quantity,
-            COALESCE(
+            -- Add-on: its own packageFee. Main: subscription packPrice, else packageFee
+            IF(mp.useOfPack = 'Add-on', mp.packageFee, COALESCE(
                 (
                     SELECT os1.packPrice
                     FROM processorders p1
@@ -1346,10 +1347,11 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
                     LIMIT 1
                 ),
                 mp.packageFee
-            ) * op.qty AS amount
+            )) * op.qty AS amount
           FROM orderpackage op
           JOIN marketplacepackages mp ON op.packageId = mp.id
           WHERE op.orderId = ?
+          ORDER BY (mp.useOfPack = 'Add-on'), op.id
           `;
 
       // unitPrice is always calculated per 1 kg (for weight units):
@@ -1827,6 +1829,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
       op.qty AS packageQty,
       mp.displayName,
       mp.packageFee AS price,
+      mp.useOfPack,
       pt.typeName,
       pd.qty AS itemQty
     FROM orderpackage op
@@ -1834,7 +1837,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     LEFT JOIN packagedetails pd ON pd.packageId = mp.id
     LEFT JOIN producttypes pt ON pt.id = pd.productTypeId
     WHERE op.orderId = ?
-    ORDER BY op.id, pt.typeName
+    ORDER BY (mp.useOfPack = 'Add-on'), op.id, pt.typeName
     `,
     [processOrderId]
   );
@@ -1844,7 +1847,10 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     if (!groupedPackages.has(row.orderPackageId)) {
       groupedPackages.set(row.orderPackageId, {
         name: row.displayName,
-        price: round2(toNum(isSubscription ? order.subscriptionPackPrice : row.price)),
+        // Subscription: main = ordersubcriptions.packPrice, add-on = its packageFee
+        price: round2(toNum(
+          isSubscription && row.useOfPack !== "Add-on" ? order.subscriptionPackPrice : row.price
+        )),
         qty: parseInt(row.packageQty, 10) || 1,
         items: [],
       });
@@ -2197,6 +2203,8 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
   const [subs] = await queryable.query(
     `
       SELECT os.id, os.packPrice, os.allSheduleDates,
+             -- one delivery = main + add-ons (allPackPrice)
+             COALESCE(os.allPackPrice, 0) AS deliveryPrice,
              DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS lastSheduleDate,
              o.ordType
       FROM ordersubcriptions os
@@ -2343,11 +2351,6 @@ const getPopupOrderType = (ordType, sheduleType) => {
   return "One Time";
 };
 
-const isFirstProcessOrderOfOrder = async (conn, orderId, processOrderId) => {
-
-  const [rows] = await conn.query("SELECT MIN(id) AS firstId FROM processorders WHERE orderId = ?", [orderId]);
-  return Number(rows[0]?.firstId) === Number(processOrderId);
-};
 
 const getPendingConfirmationOrderDao = async (
   userId,
@@ -2750,13 +2753,12 @@ const confirmSubscriptionDeliveryDao = async ({ processOrderId, userId }) => {
       [qrCodeUrl, processOrderId]
     );
 
-    const countThisDelivery = !(await isFirstProcessOrderOfOrder(conn, row.orderId, processOrderId));
     await conn.query(
       `UPDATE ordersubcriptions
-       SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - ?, 0),
-           usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+       SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0),
+           usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(allPackPrice, 0), 0)
        WHERE id = ?`,
-      [countThisDelivery ? 1 : 0, subscription.id]
+      [subscription.id]
     );
 
     console.log("[Order Confirmation] Subscription delivery confirmed:", {
@@ -2820,7 +2822,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
     const { processOrderId, invNo } = await insertSubscriptionDeliveryProcessOrder(conn, {
       orderId,
       paymentMethod: template.paymentMethod,
-      packPrice: subscription.packPrice,
+      packPrice: subscription.deliveryPrice, // main + add-ons for one delivery
       sheduleDate,
       confirmed,
       isSubscription,
@@ -2887,7 +2889,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       confirmed
         ? `UPDATE ordersubcriptions
            SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0),
-               usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+               usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(allPackPrice, 0), 0)
            WHERE id = ?`
         : `UPDATE ordersubcriptions
            SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
@@ -2896,7 +2898,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
     );
 
     if (!confirmed) {
-      await insertCancelTransaction(conn, processOrderId, subscription.packPrice);
+      await insertCancelTransaction(conn, processOrderId, subscription.deliveryPrice);
     }
 
     console.log("[Order Confirmation] Subscription delivery saved:", {
@@ -3003,14 +3005,13 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       if (Number(po.isPaid) === 1) {
         await insertCancelTransaction(conn, processOrderId, po.amount);
       }
-      if (!(await isFirstProcessOrderOfOrder(conn, po.orderId, processOrderId))) {
-        await conn.query(
-          `UPDATE ordersubcriptions
-           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
-           WHERE orderId = ?`,
-          [po.orderId]
-        );
-      }
+
+      await conn.query(
+        `UPDATE ordersubcriptions
+         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+         WHERE orderId = ?`,
+        [po.orderId]
+      );
 
       await conn.commit();
 
