@@ -95,11 +95,12 @@ exports.getFamilyPackItemsDAO = (orderId) => {
     collectionofficer.query(sql, [orderId], (err, results) => {
       if (err) return reject(err);
 
-      // One entry per purchased quantity of each package
       const expanded = [];
       results.forEach((row) => {
+        const qty = Number(row.qty) || 1;
+        const perPackage = (parseFloat(row.amount) || 0) / qty;
         for (let i = 0; i < row.qty; i++) {
-          expanded.push({ ...row });
+          expanded.push({ ...row, amount: perPackage.toFixed(2) });
         }
       });
 

@@ -1217,13 +1217,14 @@ const getOrderPackageDetailsDao = async (orderId) => {
       const packages = [];
 
       Object.values(groupedPackages).forEach(pack => {
+        const pricePerPackage = pack.productPrice / (pack.packageQty || 1);
         // Create separate entries based on packageQty
         for (let i = 0; i < pack.packageQty; i++) {
           packages.push({
             packageId: pack.packageId,
             displayName: pack.displayName,
             isAddon: pack.isAddon,
-            productPrice: `Rs. ${pack.productPrice.toFixed(2)}`,
+            productPrice: `Rs. ${pricePerPackage.toFixed(2)}`,
             products: pack.products.map(p => ({
               typeName: p.typeName,
               qty: String(p.qty).padStart(2, '0'),
@@ -1454,7 +1455,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         if (Array.isArray(familyPackItems)) {
           familyPackItems.forEach(item => {
             const qty = parseInt(item.quantity) || 1;
-            const unitPrice = parseFloat(item.amount) || 0;
+            const unitPrice = (parseFloat(item.amount) || 0) / qty;
 
             for (let i = 0; i < qty; i++) {
               processedFamilyPackItems.push({
