@@ -1757,7 +1757,8 @@ const findSameDayConfirmedOrder = async (queryable, processOrderId) => {
       AND DATE(po2.sheduleDate) = DATE(po.sheduleDate)
       AND po2.status = 'Ordered'
       AND COALESCE(po2.isConfirmed, 0) = 1
-    ORDER BY (o2.ordType = 'Subscription') DESC, po2.id ASC
+      AND o2.ordType = 'Subscription'
+    ORDER BY po2.id ASC
     LIMIT 1
     `,
     [processOrderId]
