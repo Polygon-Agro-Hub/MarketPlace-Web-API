@@ -222,8 +222,9 @@ exports.getAllProductDao = (search) => {
         mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice
       FROM marketplacepackages mp
       LEFT JOIN definepackage dp ON mp.id = dp.packageId
-      WHERE mp.status = 'Enabled' 
+      WHERE mp.status = 'Enabled'
       AND mp.isValid = 1 AND dp.id IS NOT NULL
+      AND mp.useOfPack = 'Main'
     `;
 
     const params = [];

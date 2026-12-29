@@ -1262,55 +1262,38 @@ exports.recurringUpdateOrderAdditionalItems = (connection, orderId) => {
   });
 };
 
-exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
+// Note: the id passed in is the processorders.id
+exports.recurringUpdateProcessingOrderValues = (connection, processOrderId) => {
   return new Promise((resolve, reject) => {
-
     const sql = `
-          UPDATE processorders p
-          SET
-            p.total = COALESCE(
-                        (SELECT SUM(oai.normalPrice)
-                        FROM orderadditionalitems oai
-                        WHERE oai.proOrderId = p.id), 0
-                      )
-                      + COALESCE(
-                        (SELECT mp.packageFee
-                        FROM orderpackage op
-                        JOIN marketplacepackages mp ON mp.id = op.packageId
-                        WHERE op.orderId = p.id
-                        LIMIT 1), 0
-                      ),
+      UPDATE processorders p
+      LEFT JOIN (
+        SELECT
+          SUM(normalPrice) AS normalTotal,
+          SUM(price) AS priceTotal,
+          SUM(discount) AS discountTotal
+        FROM orderadditionalitems
+        WHERE proOrderId = ?
+      ) items ON TRUE
+      LEFT JOIN (
+        SELECT SUM(mp.packageFee * op.qty) AS packageTotal
+        FROM orderpackage op
+        JOIN marketplacepackages mp ON mp.id = op.packageId
+        WHERE op.orderId = ?
+      ) packs ON TRUE
+      SET
+        p.total = COALESCE(items.normalTotal, 0) + COALESCE(packs.packageTotal, 0),
+        p.fullTotal = COALESCE(items.priceTotal, 0) + COALESCE(packs.packageTotal, 0),
+        p.discount = COALESCE(items.discountTotal, 0)
+      WHERE p.id = ?
+    `;
 
-            p.fullTotal = COALESCE(
-                            (SELECT SUM(oai.price)
-                            FROM orderadditionalitems oai
-                            WHERE oai.proOrderId = p.id), 0
-                          )
-                          + COALESCE(
-                            (SELECT mp.packageFee
-                            FROM orderpackage op
-                            JOIN marketplacepackages mp ON mp.id = op.packageId
-                            WHERE op.orderId = p.id
-                            LIMIT 1), 0
-                          ),
-
-            p.discount = COALESCE(
-                          (SELECT SUM(oai.discount)
-                            FROM orderadditionalitems oai
-                            WHERE oai.proOrderId = p.id), 0
-                        )
-          WHERE p.id = ?;
-        `;
-    const values = [orderId];
-
-    connection.query(sql, values, (err, results) => {
+    connection.query(sql, [processOrderId, processOrderId, processOrderId], (err, results) => {
       if (err) {
-        console.error('Error processorder price for reccuring:', err);
-        reject(err);
-      } else {
-        console.log(`Order package saved in transaction: processorder price for reccuring`);
-        resolve(results);
+        console.error('Error updating process order totals for recurring:', err);
+        return reject(err);
       }
+      resolve(results);
     });
   });
 };
