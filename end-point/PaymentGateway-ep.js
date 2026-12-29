@@ -199,7 +199,11 @@ const placeOrderAfterPayment = async (payload, paymentId) => {
     await CartDao.saveOrderItemsWithTransaction(connection, orderId, po.insertId, cartItems);
 
     if (isRecurring) {
-      await CartDao.createOrderSubscriptionWithTransaction(connection, { orderId, scheduleDates });
+      await CartDao.createOrderSubscriptionWithTransaction(connection, {
+        orderId,
+        scheduleDates,
+        earliestPossibleDate,
+      });
     }
 
     await CartDao.applyCreditLimitBonusIfEligible(connection, userId);

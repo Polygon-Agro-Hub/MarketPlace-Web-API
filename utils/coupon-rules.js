@@ -3,7 +3,6 @@ const { collectionofficer } = require("../startup/database");
 const { getLocalDateString, formatDay } = require("./coupon-date");
 
 const BUSINESS_TZ = "Asia/Colombo";
-const MAX_COUPONS = 5;
 const MAX_USES_MESSAGE = "The coupon has already reached its maximum number of uses.";
 
 class CouponError extends Error {
@@ -60,9 +59,6 @@ const evaluateCoupons = async (
   const codes = readCouponCodes({ couponCodes });
   if (!codes.length) throw new CouponError("Enter a coupon code.");
   if (new Set(codes).size !== codes.length) throw new CouponError("This code is already applied.");
-  if (codes.length > MAX_COUPONS) {
-    throw new CouponError(`You can apply up to ${MAX_COUPONS} codes.`);
-  }
 
   // Lock every row in id order first, so two orders can't deadlock or share a voucher
   if (lock) {
@@ -91,9 +87,9 @@ const evaluateCoupons = async (
     if (applied.length && applied[0].category !== "Selling") {
       fail("Only one code is allowed. Apply a paid voucher first to add more.", "COUPON_NOT_STACKABLE");
     }
-    if (c.category === "Promos" && applied.some((a) => a.category === "Promos")) {
-      fail("Only one promo is allowed per order.", "PROMO_LIMIT");
-    }
+    // if (c.category === "Promos" && applied.some((a) => a.category === "Promos")) {
+    //   fail("Only one promo is allowed per order.", "PROMO_LIMIT");
+    // }
 
     const free = isFree(c.type);
     if (free) {
@@ -150,7 +146,7 @@ const evaluateCoupons = async (
         fail("Package total must be greater than the voucher value.", "PACKAGE_TOTAL_TOO_LOW");
       }
       if (discount > 0 && total >= cartTotals.cartTotal) {
-        fail("Order total must be greater than the total discount.", "COUPON_EXCEEDS_TOTAL");
+        fail("Order total must be greater than the voucher value.", "COUPON_EXCEEDS_TOTAL");
       }
     }
 

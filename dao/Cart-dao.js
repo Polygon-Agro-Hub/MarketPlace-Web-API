@@ -817,10 +817,20 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
     });
   });
 };
+
 // One ordersubcriptions row per recurring order
-exports.createOrderSubscriptionWithTransaction = (connection, { orderId, scheduleDates }) => {
+exports.createOrderSubscriptionWithTransaction = (
+  connection,
+  { orderId, scheduleDates, earliestPossibleDate }
+) => {
   const total = scheduleDates.length;
   const last = scheduleDates[total - 1];
+  const toDate = (v) => (v ? String(v).slice(0, 10) : null);
+
+  // The first order counts as used only if it is on the EPSD
+  const isFirstOnEpsd =
+    !!earliestPossibleDate &&
+    toDate(scheduleDates[0]) === toDate(earliestPossibleDate);
 
   return runQuery(
     connection,
@@ -829,10 +839,10 @@ exports.createOrderSubscriptionWithTransaction = (connection, { orderId, schedul
      VALUES (?, ?, ?, ?, ?, 'Active')`,
     [
       orderId,
-      last,                         // 'YYYY-MM-DD' -> TIMESTAMP
-      JSON.stringify(scheduleDates),// ["2026-12-17","2026-12-24",...]
+      last,
+      JSON.stringify(scheduleDates),
       total,
-      Math.max(total - 1, 0),       // first order is already in processorders
+      isFirstOnEpsd ? total - 1 : total,
     ]
   );
 };

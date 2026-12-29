@@ -91,14 +91,14 @@ exports.markOrderAsSubscriptionWithTransaction = async (connection, orderId) => 
 
 exports.createOrderSubscriptionWithTransaction = async (
   connection,
-  { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount }
+  { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount }
 ) => {
   const result = await runQuery(
     connection,
     `
       INSERT INTO ordersubcriptions (
-        orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     [
       orderId,
@@ -107,6 +107,7 @@ exports.createOrderSubscriptionWithTransaction = async (
       allocatedAmount,
       usedallocated,
       packPrice,
+      allPackPrice,
       ordCount,
       remainOrdCount,
     ]
