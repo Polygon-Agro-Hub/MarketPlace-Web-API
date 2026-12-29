@@ -492,7 +492,7 @@ exports.getUserCart = async (req, res) => {
   try {
     const { userId } = req.user;
 
-    // Get user's cart (now includes creditBalance via JOIN)
+    // Get user's cart (includes creditBalance via JOIN)
     const userCart = await ProductDao.getUserCartWithDetailsDao(userId);
 
     if (userCart.length === 0) {
@@ -514,9 +514,9 @@ exports.getUserCart = async (req, res) => {
           summary: {
             totalPackages: 0,
             totalProducts: 0,
-            couponDiscount: 0
-          }
-        }
+            couponDiscount: 0,
+          },
+        },
       });
     }
 
@@ -526,11 +526,10 @@ exports.getUserCart = async (req, res) => {
       creditBalance: parseFloat(userCart[0].creditBalance) || 0,
     };
 
-    // Get packages in cart
+    // Get packages in cart (includes selected add-ons)
     const cartPackages = await ProductDao.getCartPackagesDao(cartId);
 
-    // Cart packages are expanded per quantity, so the same packageId can repeat.
-    // Cache per packageId to avoid running the same queries again.
+    // The same packageId can repeat, so cache its queries
     const detailsCache = new Map();
     const getPackageData = (packageId) => {
       if (!detailsCache.has(packageId)) {
@@ -545,31 +544,71 @@ exports.getUserCart = async (req, res) => {
       return detailsCache.get(packageId);
     };
 
-    // Get package details (product types + chosen marketplace items) for each package
-    const packagesWithDetails = await Promise.all(
-      cartPackages.map(async (pkg) => {
-        const [packageItems, marketplaceRows] = await getPackageData(pkg.packageId);
+    // Product types + marketplace items for any package (main or add-on)
+    const getItems = async (packageId) => {
+      const [packageItems, marketplaceRows] = await getPackageData(packageId);
 
-        // Group marketplace items by product type
-        const itemsByType = {};
-        marketplaceRows.forEach((row) => {
-          (itemsByType[row.productTypeId] ||= []).push({
-            id: row.marketplaceItemId,
-            name: row.name,
-            quantity: parseFloat(row.quantity) || 0,
-            isEnable: row.isEnable,
-          });
+      const itemsByType = {};
+      marketplaceRows.forEach((row) => {
+        (itemsByType[row.productTypeId] ||= []).push({
+          id: row.marketplaceItemId,
+          name: row.name,
+          quantity: parseFloat(row.quantity) || 0,
+          isEnable: row.isEnable,
         });
+      });
 
-        const itemsWithMarketplace = packageItems.map((item) => ({
-          ...item,
-          marketplaceItems: itemsByType[item.productTypeId] || [],
-        }));
+      return packageItems.map((item) => ({
+        name: item.name, // product type, e.g. "Up Country Fruit"
+        quantity: item.quantity,
+        hasSpecialBadge: false,
+        marketplaceItems: itemsByType[item.productTypeId] || [],
+      }));
+    };
+
+    // Add-ons are shown inside their main package, not as separate cards
+    const mainPackages = cartPackages.filter((p) => p.useOfPack !== "Add-on");
+    const mainIds = [...new Set(mainPackages.map((p) => p.packageId))];
+    const addonRows = await ProductDao.getCartAddonsDao(cartId, mainIds);
+
+    const addons = await Promise.all(
+      addonRows.map(async (row) => {
+        const quantity = Number(row.cartQty) || 0;
 
         return {
-          ...pkg,
-          items: itemsWithMarketplace,
-          totalItems: packageItems.reduce((sum, item) => sum + item.quantity, 0)
+          mainId: row.mainId,
+          id: row.packageId,
+          packageName: row.packageName,
+          image: row.image,
+          description: row.description, // for the "Details" popup
+          price: parseFloat(row.price) || 0,
+          quantity,
+          isAdded: quantity > 0,
+          isAvailable: row.status === "Enabled" && row.isValid === 1,
+          items: await getItems(row.packageId),
+        };
+      })
+    );
+
+    const packages = await Promise.all(
+      mainPackages.map(async (pkg) => {
+        const items = await getItems(pkg.packageId);
+
+        return {
+          id: pkg.packageId,
+          cartItemId: pkg.cartItemId,
+          packageName: pkg.packageName,
+          totalItems: items.reduce((sum, item) => sum + item.quantity, 0),
+          price: parseFloat(pkg.price),
+          quantity: pkg.quantity,
+          image: pkg.image,
+          description: pkg.description,
+          status: pkg.status,
+          packageType: pkg.packageType,
+          endDate: pkg.endDate,
+          seasonalNotice: pkg.seasonalNotice, // null for non-seasonal packages
+          items,
+          addons: addons.filter((a) => a.mainId === pkg.packageId),
         };
       })
     );
@@ -577,26 +616,20 @@ exports.getUserCart = async (req, res) => {
     // Get individual products in cart
     const cartProducts = await ProductDao.getCartProductsDao(cartId);
 
-    // Calculate total saved amount: sum of (comPrice - discountedPrice) * normalized quantity
+    // Total saved: (comPrice - discountedPrice) * quantity in kg
     const savedAmount = cartProducts.reduce((sum, product) => {
       const comPrice = parseFloat(product.comPrice) || 0;
       const discountedPrice = parseFloat(product.discountedPrice) || 0;
       const rawQty = parseFloat(product.quantity) || 0;
-      const unit = (product.unit || '').toLowerCase();
-
-      let qtyInKg = rawQty;
-      if (unit === 'g') {
-        qtyInKg = rawQty / 1000;
-      } else if (unit === 'kg') {
-        qtyInKg = rawQty;
-      }
+      const unit = (product.unit || "").toLowerCase();
+      const qtyInKg = unit === "g" ? rawQty / 1000 : rawQty;
 
       const diff = (comPrice - discountedPrice) * qtyInKg;
       return sum + (diff > 0 ? diff : 0);
     }, 0);
 
     // Format products for frontend
-    const formattedProducts = cartProducts.map(product => ({
+    const formattedProducts = cartProducts.map((product) => ({
       id: product.productId,
       cartItemId: product.cartItemId,
       name: product.name,
@@ -614,65 +647,34 @@ exports.getUserCart = async (req, res) => {
       varietyNameEnglish: product.varietyNameEnglish,
       category: product.category,
       createdAt: product.createdAt,
-      isEnable: product.isEnable
+      isEnable: product.isEnable,
     }));
-
-    console.log('formatted products', formattedProducts);
 
     // Get cart summary
     const summary = await ProductDao.getCartSummaryDao(cartId);
 
-    // Format response to match frontend structure
-    const responseData = {
-      cart: cartInfo,
-      packages: packagesWithDetails.map(pkg => ({
-        id: pkg.packageId,
-        cartItemId: pkg.cartItemId,
-        packageName: pkg.packageName,
-        totalItems: pkg.totalItems,
-        price: parseFloat(pkg.price),
-        quantity: pkg.quantity,
-        image: pkg.image,
-        description: pkg.description,
-        status: pkg.status,
-        packageType: pkg.packageType,
-        endDate: pkg.endDate,
-        seasonalNotice: pkg.seasonalNotice,   // null for non-seasonal packages
-        items: pkg.items.map(item => ({
-          name: item.name,                        // product type, e.g. "Up Country Fruit"
-          quantity: item.quantity,
-          hasSpecialBadge: false,
-          marketplaceItems: item.marketplaceItems // e.g. [{ id, name, quantity }, ...]
-        }))
-      })),
-      additionalItems: formattedProducts.length > 0 ? [{
-        id: 2,
-        packageName: "Selected Items",
-        Items: formattedProducts
-      }] : [],
-      summary: {
-        ...summary,
-        totalPackages: summary.totalPackages,
-        totalProducts: summary.totalProducts,
-        couponDiscount: parseFloat(cartInfo.couponValue) || 0,
-        savedAmount: parseFloat(savedAmount.toFixed(2))
-      }
-    };
-
-    console.log('response data', responseData);
-
     res.status(200).json({
       status: true,
       message: "Cart data retrieved successfully",
-      data: responseData
+      data: {
+        cart: cartInfo,
+        packages,
+        additionalItems: formattedProducts.length > 0
+          ? [{ id: 2, packageName: "Selected Items", Items: formattedProducts }]
+          : [],
+        summary: {
+          ...summary,
+          couponDiscount: parseFloat(cartInfo.couponValue) || 0,
+          savedAmount: parseFloat(savedAmount.toFixed(2)),
+        },
+      },
     });
-
   } catch (err) {
     console.error("Error retrieving cart:", err);
     res.status(500).json({
       status: false,
       error: "An error occurred while retrieving cart data",
-      details: err.message
+      details: err.message,
     });
   }
 };
@@ -832,7 +834,7 @@ exports.removeCartProduct = async (req, res) => {
   }
 };
 
-// Remove package from cart
+// Remove one unit of a package (main or add-on) from the cart
 exports.removeCartPackage = async (req, res) => {
   try {
     const { userId } = req.user;
@@ -841,64 +843,61 @@ exports.removeCartPackage = async (req, res) => {
     if (!packageId) {
       return res.status(400).json({
         status: false,
-        message: "Package ID is required"
+        message: "Package ID is required",
       });
     }
 
-    // Get user's cart
     const userCart = await ProductDao.getUserCartWithDetailsDao(userId);
 
     if (userCart.length === 0) {
       return res.status(404).json({
         status: false,
-        message: "Cart not found"
+        message: "Cart not found",
       });
     }
 
     const cartId = userCart[0].cartId;
 
-    // Get current quantity of the package in cart
     const cartPackage = await ProductDao.getCartPackageDao(cartId, packageId);
 
     if (!cartPackage || cartPackage.length === 0) {
       return res.status(404).json({
         status: false,
-        message: "Package not found in cart"
+        message: "Package not found in cart",
       });
     }
 
     const currentQty = cartPackage[0].qty;
 
-    let removeResult;
-
-    if (currentQty > 1) {
-      // Decrement quantity by 1
-      removeResult = await ProductDao.decrementCartPackageQtyDao(cartId, packageId);
-    } else {
-      // Remove the entire record if qty is 1
-      removeResult = await ProductDao.removeCartPackageDao(cartId, packageId);
-    }
+    const removeResult = currentQty > 1
+      ? await ProductDao.decrementCartPackageQtyDao(cartId, packageId)
+      : await ProductDao.removeCartPackageDao(cartId, packageId);
 
     if (removeResult.affectedRows === 0) {
       return res.status(404).json({
         status: false,
-        message: "Failed to update cart"
+        message: "Failed to update cart",
       });
     }
 
-    res.status(200).json({
+    // If a main package is now gone, delete add-ons that no other
+    // main package in this cart still offers
+    if (currentQty <= 1) {
+      await ProductDao.removeOrphanAddonsDao(cartId);
+    }
+
+    return res.status(200).json({
       status: true,
       message: currentQty > 1
         ? "Package quantity decreased successfully"
-        : "Package removed from cart successfully"
+        : "Package removed from cart successfully",
     });
-
   } catch (err) {
     console.error("Error removing package from cart:", err);
-    res.status(500).json({
+    return res.status(500).json({
       status: false,
       error: "An error occurred while removing package from cart",
-      details: err.message
+      details: err.message,
     });
   }
 };
@@ -1384,6 +1383,14 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
       : [];
     const userPhone = await ProductDao.getUserPhoneDao(userId);
 
+    // 5. Free delivery: a confirmed "Ordered" order already exists on that date
+    const hasOrderOnDate = isSchedulable
+      ? await ProductDao.hasConfirmedOrderOnDateDao(userId, minDeliveryDate)
+      : false;
+    const freeDeliveryDate = hasOrderOnDate ? minDeliveryDate : null;
+
+    console.log(freeDeliveryDate, "freeDeliveryDate");
+
     const hasOneTimePackages = packages.some((p) => p.packageType === "One Time");
     const hasRecurringPackages = packages.some((p) => p.packageType === "Recurring");
     const startPushedEarliest = !!startLimit && startLimit.startDate > gapEarliest;
@@ -1427,6 +1434,7 @@ exports.getCheckoutScheduleInfo = async (req, res) => {
         latestDate,
         isSchedulable,
         isTempMinApplied,
+        freeDeliveryDate,    // "YYYY-MM-DD" or null
         limitingPackageId: endLimit ? endLimit.packageId : null,
         startLimitingPackageId: startLimit ? startLimit.packageId : null,
         note,
