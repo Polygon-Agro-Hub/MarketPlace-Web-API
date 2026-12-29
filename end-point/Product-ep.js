@@ -582,6 +582,7 @@ exports.getUserCart = async (req, res) => {
           image: row.image,
           description: row.description, // for the "Details" popup
           price: parseFloat(row.price) || 0,
+          savings: Math.max(0, parseFloat(row.savings) || 0), // "Saves Rs. X" flag
           quantity,
           isAdded: quantity > 0,
           isAvailable: row.status === "Enabled" && row.isValid === 1,
