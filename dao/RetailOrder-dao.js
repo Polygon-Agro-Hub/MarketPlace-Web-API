@@ -1036,7 +1036,7 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         (p.isCoupon = 1 AND p.couponType LIKE 'Free Delivery') AS isFreeDeliveryCoupon,
         p.invNo AS invoiceNo,
         u.buyerType,
-        COALESCE(c.fixDiscount, 0) AS couponDiscount,
+        COALESCE(p.couponValue, 0) AS couponDiscount,
         CASE
           WHEN o.delivaryMethod = 'PICKUP' THEN 'PICKUP'
           WHEN o.delivaryMethod = 'DELIVERY' THEN 'DELIVERY'
