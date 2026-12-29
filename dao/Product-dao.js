@@ -1533,7 +1533,7 @@ exports.getCartDisabledItemsDao = async (cartId) => {
   return { packages, products };
 };
 
-// All add-ons linked to the given main packages, with the quantity in this cart
+// All add-ons linked to the given main packages, with cart quantity and savings
 exports.getCartAddonsDao = (cartId, mainIds) => {
   return new Promise((resolve, reject) => {
     if (!mainIds.length) return resolve([]);
@@ -1548,7 +1548,19 @@ exports.getCartAddonsDao = (cartId, mainIds) => {
         mp.packageFee AS price,
         mp.status,
         mp.isValid,
-        COALESCE(cq.qty, 0) AS cartQty
+        COALESCE(cq.qty, 0) AS cartQty,
+        (
+          SELECT SUM((mi.discountedPrice - mi.pkgBasePrice) * dpi.qty)
+          FROM definepackageitems dpi
+          JOIN marketplaceitems mi ON mi.id = dpi.productId
+          WHERE dpi.definePackageId = (
+            SELECT dp.id
+            FROM definepackage dp
+            WHERE dp.packageId = mp.id
+            ORDER BY dp.createdAt DESC, dp.id DESC
+            LIMIT 1
+          )
+        ) AS savings
       FROM packageaddon pa
       JOIN marketplacepackages mp
         ON mp.id = pa.subId AND mp.useOfPack = 'Add-on'
