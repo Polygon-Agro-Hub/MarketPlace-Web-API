@@ -94,6 +94,10 @@ exports.getRecurringOrderDetails = async (req, res) => {
     );
 
     const pauseSummary = await RetailOrderDao.getPauseSummaryDao(result.header.orderId);
+    const subscriptionPackages =
+      result.header.ordType === 'Subscription'
+        ? await RetailOrderDao.getSubscriptionPackagesDao(result.sourceOrderId)
+        : { packages: [], perDeliveryTotal: null };
 
     return res.status(200).json({
       status: true,
@@ -102,6 +106,7 @@ exports.getRecurringOrderDetails = async (req, res) => {
         ...result.header,
         hasPausedDates: pausedFlag,
         ...pauseSummary,
+        ...subscriptionPackages,
       },
       orders: previousOrders,
     });
