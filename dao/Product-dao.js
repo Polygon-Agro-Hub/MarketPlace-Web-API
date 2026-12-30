@@ -1493,6 +1493,7 @@ exports.hasConfirmedOrderOnDateDao = (userId, date) => {
       FROM processorders po
       JOIN orders o ON o.id = po.orderId
       WHERE o.userId = ?
+        AND o.ordType = 'Subscription'
         AND po.status = 'Ordered'
         AND po.isConfirmed = 1
         AND po.sheduleDate >= ?

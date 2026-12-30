@@ -1741,7 +1741,7 @@ const DASH_RETAIL_SERVICE_FEE = 180;
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
 
-const findSameDayConfirmedOrder = async (queryable, processOrderId) => {
+const findSameDayConfirmedOrder = async (queryable, processOrderId, scheduleDate = null) => {
   const [rows] = await queryable.query(
     `
     SELECT o2.ordType
@@ -1751,16 +1751,16 @@ const findSameDayConfirmedOrder = async (queryable, processOrderId) => {
     INNER JOIN processorders po2 ON po2.orderId = o2.id
     WHERE po.id = ?
       AND o.ordType = 'Regular'
-      AND o.sheduleType = 'One Time'
       AND LOWER(COALESCE(o.delivaryMethod, '')) <> 'pickup'
       AND po2.id <> po.id
-      AND DATE(po2.sheduleDate) = DATE(po.sheduleDate)
+      AND DATE(po2.sheduleDate) = DATE(COALESCE(?, po.sheduleDate))
       AND po2.status = 'Ordered'
       AND COALESCE(po2.isConfirmed, 0) = 1
-    ORDER BY (o2.ordType = 'Subscription') DESC, po2.id ASC
+      AND o2.ordType = 'Subscription'
+    ORDER BY po2.id ASC
     LIMIT 1
     `,
-    [processOrderId]
+    [processOrderId, scheduleDate]
   );
   return rows.length ? rows[0].ordType || "Regular" : null;
 };
@@ -1918,7 +1918,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
   const baseDeliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(order.deliveryCharge));
   const sameDayOrderType =
     !isSubscription && baseDeliveryFee > 0
-      ? await findSameDayConfirmedOrder(db, processOrderId)
+      ? await findSameDayConfirmedOrder(db, processOrderId, options.scheduleDate || null)
       : null;
   const deliveryFee = sameDayOrderType ? 0 : baseDeliveryFee;
 
@@ -2648,6 +2648,19 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   return { total, fullTotal, discount };
 };
 
+const reduceRecurringRemainCount = async (conn, row) => {
+  if (row.ordType !== "Regular") return;
+  await conn.query(
+    `UPDATE ordersubcriptions os
+     JOIN orders o ON o.id = os.orderId
+     SET os.remainOrdCount = GREATEST(COALESCE(os.remainOrdCount, 0) - 1, 0)
+     WHERE os.orderId = ?
+       AND o.ordType = 'Regular'
+       AND o.sheduleType <> 'One Time'`,
+    [row.orderId]
+  );
+};
+
 const confirmWithoutGatewayDao = async ({ processOrderId, userId, summary }) => {
   const { paymentType } = summary;
   const isCardOrder = paymentType === "CARD" || paymentType === "CARD_CREDIT";
@@ -2677,6 +2690,8 @@ const confirmWithoutGatewayDao = async ({ processOrderId, userId, summary }) => 
       moneyPaid: toNum(row.moneyPaid),
       transactionId: null,
     });
+
+    await reduceRecurringRemainCount(conn, row);
 
     return { confirmed: true };
   });
@@ -2718,6 +2733,8 @@ const confirmAfterCardPaymentDao = async ({ processOrderId, creditApplied = 0, a
       moneyPaid: moneyPaidTotal,
       transactionId,
     });
+
+    await reduceRecurringRemainCount(conn, row);
 
     return { confirmed: true };
   });
@@ -2782,6 +2799,7 @@ const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, us
 
   const data = await getOrderConfirmationDao(template.id, userId, buyerType, {
     asNewDelivery: !isSubscription,
+    scheduleDate: sheduleDate,
   });
   if (!data) return null;
 
@@ -2859,13 +2877,14 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
         deliveryCharge: template.deliveryCharge,
       });
 
-      // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
-      await conn.query(
-        `UPDATE ordersubcriptions
-         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
-         WHERE id = ?`,
-        [subscription.id]
-      );
+      if (!confirmed) {
+        await conn.query(
+          `UPDATE ordersubcriptions
+           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+           WHERE id = ?`,
+          [subscription.id]
+        );
+      }
 
       console.log("[Order Confirmation] Regular recurring delivery created:", {
         orderId,
@@ -3030,6 +3049,8 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+
+    await reduceRecurringRemainCount(conn, po);
 
     if (Number(po.isPaid) === 1) {
       await insertCancelTransaction(conn, processOrderId, creditRefund);
