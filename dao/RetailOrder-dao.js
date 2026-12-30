@@ -2094,7 +2094,7 @@ const POPUP_UTC_OFFSET = "+05:30";
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
 // true = popup open all day.
-const POPUP_IGNORE_TIME_WINDOW = true;
+const POPUP_IGNORE_TIME_WINDOW = false;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;
