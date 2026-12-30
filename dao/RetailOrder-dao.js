@@ -185,6 +185,14 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           ORDER BY os.id DESC
           LIMIT 1
         ) AS packFee,
+        (
+          -- main + all add-ons for one delivery (shown next to the plan length)
+          SELECT os.allPackPrice
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
+        ) AS allPackPrice,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
         po.deliveryCharge AS deliveryCharge,
@@ -332,16 +340,14 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
                 ordType: order.ordType || null,
-                // Plan length in weeks, and the price of the packs on this order
                 validityPeriod: order.validityPeriod != null ? Number(order.validityPeriod) : null,
                 packFee: order.packFee != null ? Number(order.packFee) : null,
+                allPackPrice: order.allPackPrice != null ? Number(order.allPackPrice) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
                 addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
-                // Lets the web show the same total as the order details:
-                // delivered orders use curDlvrCharge instead of deliveryCharge
                 deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
                 curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
                 isFreeDeliveryCoupon:
