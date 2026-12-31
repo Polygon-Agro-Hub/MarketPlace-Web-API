@@ -462,8 +462,10 @@ const getRecurringScheduledPreviousOrdersDao = (userId, sourceOrderId) =>
         o.delivaryMethod AS deliveryType,
         o.sheduleType AS scheduleType,
         CASE
-          WHEN LOWER(TRIM(po.status)) = 'Delivered'
-            THEN COALESCE(po.fulltotal, 0) + COALESCE(po.curDlvrCharge, 0)
+          WHEN LOWER(TRIM(po.status)) IN ('delivered', 'return', 'return received')
+            AND po.curDlvrCharge IS NOT NULL
+            AND NOT (COALESCE(po.isCoupon, 0) = 1 AND po.couponType = 'Free Delivery')
+            THEN COALESCE(po.fulltotal, 0) - COALESCE(po.deliveryCharge, 0) + po.curDlvrCharge
           ELSE po.fulltotal
         END AS fullTotal,
         po.invNo AS invoiceNo,
