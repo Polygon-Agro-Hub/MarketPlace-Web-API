@@ -185,8 +185,17 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           ORDER BY os.id DESC
           LIMIT 1
         ) AS packFee,
+        (
+          -- main + all add-ons for one delivery (shown next to the plan length)
+          SELECT os.allPackPrice
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
+        ) AS allPackPrice,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.amount AS paidAmount,
         po.deliveryCharge AS deliveryCharge,
         po.curDlvrCharge AS curDlvrCharge,
         po.isCoupon AS isCoupon,
@@ -332,16 +341,15 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
                 ordType: order.ordType || null,
-                // Plan length in weeks, and the price of the packs on this order
                 validityPeriod: order.validityPeriod != null ? Number(order.validityPeriod) : null,
                 packFee: order.packFee != null ? Number(order.packFee) : null,
+                allPackPrice: order.allPackPrice != null ? Number(order.allPackPrice) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
                 addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
-                // Lets the web show the same total as the order details:
-                // delivered orders use curDlvrCharge instead of deliveryCharge
+                paidAmount: order.paidAmount != null ? parseFloat(order.paidAmount) : null,
                 deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
                 curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
                 isFreeDeliveryCoupon:
@@ -1439,12 +1447,11 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           invoice.isCoupon &&
           (invoice.couponType === 'Free Delivery' || invoice.couponType === 'Free Delivary');
 
-        // Delivered orders show the charge recorded on delivery (curDlvrCharge).
-        // Free Delivery coupons and orders with no recorded charge keep deliveryCharge.
-        const isDelivered =
-          String(invoice.orderStatus || '').trim().toLowerCase() === 'delivered';
+        const usesCurrentChargeStatus = ['delivered', 'return', 'return received'].includes(
+          String(invoice.orderStatus || '').trim().toLowerCase()
+        );
         const useCurrentCharge =
-          isDelivered && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
+          usesCurrentChargeStatus && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
 
         const deliveryFee = parseFloat(
           (useCurrentCharge ? invoice.curDlvrCharge : invoice.processDeliveryCharge) || 0
@@ -2088,7 +2095,7 @@ const POPUP_UTC_OFFSET = "+05:30";
 const POPUP_OPEN_HOUR = 8;
 const POPUP_CLOSE_HOUR = 18;
 // true = popup open all day.
-const POPUP_IGNORE_TIME_WINDOW = true;
+const POPUP_IGNORE_TIME_WINDOW = false;
 
 const POPUP_ORDER_STATUS = "Ordered";
 const POPUP_IS_CONFIRMED_VALUE = 0;

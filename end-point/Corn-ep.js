@@ -15,7 +15,7 @@ const sendOrderConfirmationSMS = async () => {
         const result = await sendBulkSMSNotification(orders);
 
         return result;
-    }catch (error) {
+    } catch (error) {
         console.error('❌ Error in sendOrderConfirmationSMS:', error.message);
         console.error('Stack trace:', error.stack);
     }
@@ -30,7 +30,7 @@ const getTodayOrderConfirmationDetails = async () => {
                 CONCAT(m.phoneCode,m.phoneNumber) AS phoneNumber,
                 m.firstName AS name,
                 CASE
-                    WHEN p.sheduleDate IS NOT NULL THEN DATE(p.sheduleDate)
+                    WHEN DATE(p.sheduleDate) IS NOT NULL THEN DATE(p.sheduleDate)
                     WHEN m.buyerType = 'Retail' AND o.isPackage = 1 THEN CURDATE() + INTERVAL 3 DAY
                     WHEN m.buyerType = 'Wholesale' OR (m.buyerType = 'Retail' AND o.isPackage = 0) THEN CURDATE() + INTERVAL 2 DAY
                 END AS ordSheduleDate
@@ -173,7 +173,14 @@ const sendBulkSMSNotification = async (phone) => {
                     throw new Error(`Invalid phone number: ${phoneNumber}`);
                 }
 
-                let message = `Dear Customer,\n\nyour order is scheduled for ${items.ordSheduleDate}. Please review your order on the Home page at polygon.lk or under Home/Notifications in the Polygon mobile app. Tap Confirm to proceed or Cancel if not required, before 6:00 PM today.\n\nThank you.`;
+                let formattedDate = new Date(items.ordSheduleDate).toLocaleDateString('en-GB', {
+                    weekday: 'short',
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric'
+                });
+
+                let message = `Dear Customer,\n\nyour order is scheduled for ${formattedDate}. Please review your order on the Home page at polygon.lk or under Home/Notifications in the Polygon mobile app. Tap Confirm to proceed or Cancel if not required, before 6:00 PM today.\n\nThank you.`;
 
 
 
