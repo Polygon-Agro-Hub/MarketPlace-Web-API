@@ -195,6 +195,7 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
         ) AS allPackPrice,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.amount AS paidAmount,
         po.deliveryCharge AS deliveryCharge,
         po.curDlvrCharge AS curDlvrCharge,
         po.isCoupon AS isCoupon,
@@ -348,6 +349,7 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
+                paidAmount: order.paidAmount != null ? parseFloat(order.paidAmount) : null,
                 deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
                 curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
                 isFreeDeliveryCoupon:
