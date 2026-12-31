@@ -1447,12 +1447,11 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           invoice.isCoupon &&
           (invoice.couponType === 'Free Delivery' || invoice.couponType === 'Free Delivary');
 
-        // Delivered orders show the charge recorded on delivery (curDlvrCharge).
-        // Free Delivery coupons and orders with no recorded charge keep deliveryCharge.
-        const isDelivered =
-          String(invoice.orderStatus || '').trim().toLowerCase() === 'delivered';
+        const usesCurrentChargeStatus = ['delivered', 'return', 'return received'].includes(
+          String(invoice.orderStatus || '').trim().toLowerCase()
+        );
         const useCurrentCharge =
-          isDelivered && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
+          usesCurrentChargeStatus && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
 
         const deliveryFee = parseFloat(
           (useCurrentCharge ? invoice.curDlvrCharge : invoice.processDeliveryCharge) || 0
