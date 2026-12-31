@@ -22,6 +22,46 @@ exports.getSubscriptionPackageDao = async (packageId) => {
   return rows[0] || null;
 };
 
+exports.getSubscriptionAddonsDao = async (mainPackageId) => {
+  return runQuery(
+    collectionofficer,
+    `
+      SELECT mp.id, mp.displayName, mp.image, mp.description, mp.packageFee
+      FROM packageaddon pa
+      INNER JOIN marketplacepackages mp ON mp.id = pa.subId
+      WHERE pa.mainId = ?
+        AND mp.useOfPack = ?
+        AND mp.status = ?
+        AND mp.isValid = 1
+      GROUP BY mp.id
+      ORDER BY mp.displayName
+    `,
+    [mainPackageId, "Add-on", "Enabled"]
+  );
+};
+
+exports.getPackagesSavingsDao = async (packageIds) => {
+  if (!packageIds.length) return [];
+  return runQuery(
+    collectionofficer,
+    `
+      SELECT dp.packageId,
+        ROUND(SUM((COALESCE(mi.discountedPrice, 0) - COALESCE(mi.pkgBasePrice, 0)) * COALESCE(dpi.qty, 0)), 2) AS savings
+      FROM definepackage dp
+      INNER JOIN (
+        SELECT packageId, MAX(id) AS latestId
+        FROM definepackage
+        WHERE packageId IN (?)
+        GROUP BY packageId
+      ) latest ON latest.latestId = dp.id
+      INNER JOIN definepackageitems dpi ON dpi.definePackageId = dp.id
+      INNER JOIN marketplaceitems mi ON mi.id = dpi.productId
+      GROUP BY dp.packageId
+    `,
+    [packageIds]
+  );
+};
+
 exports.getCompanyCenterIdByCityDao = async (city) => {
   const rows = await runQuery(
     collectionofficer,
@@ -51,14 +91,14 @@ exports.markOrderAsSubscriptionWithTransaction = async (connection, orderId) => 
 
 exports.createOrderSubscriptionWithTransaction = async (
   connection,
-  { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount }
+  { orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount }
 ) => {
   const result = await runQuery(
     connection,
     `
       INSERT INTO ordersubcriptions (
-        orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, ordCount, remainOrdCount
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        orderId, lastSheduleDate, allSheduleDates, allocatedAmount, usedallocated, packPrice, allPackPrice, ordCount, remainOrdCount
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
     [
       orderId,
@@ -67,6 +107,7 @@ exports.createOrderSubscriptionWithTransaction = async (
       allocatedAmount,
       usedallocated,
       packPrice,
+      allPackPrice,
       ordCount,
       remainOrdCount,
     ]

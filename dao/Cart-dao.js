@@ -817,10 +817,20 @@ exports.createProcessOrderWithTransaction = (connection, processOrderData) => {
     });
   });
 };
+
 // One ordersubcriptions row per recurring order
-exports.createOrderSubscriptionWithTransaction = (connection, { orderId, scheduleDates }) => {
+exports.createOrderSubscriptionWithTransaction = (
+  connection,
+  { orderId, scheduleDates, earliestPossibleDate }
+) => {
   const total = scheduleDates.length;
   const last = scheduleDates[total - 1];
+  const toDate = (v) => (v ? String(v).slice(0, 10) : null);
+
+  // The first order counts as used only if it is on the EPSD
+  const isFirstOnEpsd =
+    !!earliestPossibleDate &&
+    toDate(scheduleDates[0]) === toDate(earliestPossibleDate);
 
   return runQuery(
     connection,
@@ -829,10 +839,10 @@ exports.createOrderSubscriptionWithTransaction = (connection, { orderId, schedul
      VALUES (?, ?, ?, ?, ?, 'Active')`,
     [
       orderId,
-      last,                         // 'YYYY-MM-DD' -> TIMESTAMP
-      JSON.stringify(scheduleDates),// ["2026-12-17","2026-12-24",...]
+      last,
+      JSON.stringify(scheduleDates),
       total,
-      Math.max(total - 1, 0),       // first order is already in processorders
+      isFirstOnEpsd ? total - 1 : total,
     ]
   );
 };
@@ -1262,55 +1272,38 @@ exports.recurringUpdateOrderAdditionalItems = (connection, orderId) => {
   });
 };
 
-exports.recurringUpdateProcessingOrderValues = (connection, orderId) => {
+// Note: the id passed in is the processorders.id
+exports.recurringUpdateProcessingOrderValues = (connection, processOrderId) => {
   return new Promise((resolve, reject) => {
-
     const sql = `
-          UPDATE processorders p
-          SET
-            p.total = COALESCE(
-                        (SELECT SUM(oai.normalPrice)
-                        FROM orderadditionalitems oai
-                        WHERE oai.proOrderId = p.id), 0
-                      )
-                      + COALESCE(
-                        (SELECT mp.packageFee
-                        FROM orderpackage op
-                        JOIN marketplacepackages mp ON mp.id = op.packageId
-                        WHERE op.orderId = p.id
-                        LIMIT 1), 0
-                      ),
+      UPDATE processorders p
+      LEFT JOIN (
+        SELECT
+          SUM(normalPrice) AS normalTotal,
+          SUM(price) AS priceTotal,
+          SUM(discount) AS discountTotal
+        FROM orderadditionalitems
+        WHERE proOrderId = ?
+      ) items ON TRUE
+      LEFT JOIN (
+        SELECT SUM(mp.packageFee * op.qty) AS packageTotal
+        FROM orderpackage op
+        JOIN marketplacepackages mp ON mp.id = op.packageId
+        WHERE op.orderId = ?
+      ) packs ON TRUE
+      SET
+        p.total = COALESCE(items.normalTotal, 0) + COALESCE(packs.packageTotal, 0),
+        p.fullTotal = COALESCE(items.priceTotal, 0) + COALESCE(packs.packageTotal, 0),
+        p.discount = COALESCE(items.discountTotal, 0)
+      WHERE p.id = ?
+    `;
 
-            p.fullTotal = COALESCE(
-                            (SELECT SUM(oai.price)
-                            FROM orderadditionalitems oai
-                            WHERE oai.proOrderId = p.id), 0
-                          )
-                          + COALESCE(
-                            (SELECT mp.packageFee
-                            FROM orderpackage op
-                            JOIN marketplacepackages mp ON mp.id = op.packageId
-                            WHERE op.orderId = p.id
-                            LIMIT 1), 0
-                          ),
-
-            p.discount = COALESCE(
-                          (SELECT SUM(oai.discount)
-                            FROM orderadditionalitems oai
-                            WHERE oai.proOrderId = p.id), 0
-                        )
-          WHERE p.id = ?;
-        `;
-    const values = [orderId];
-
-    connection.query(sql, values, (err, results) => {
+    connection.query(sql, [processOrderId, processOrderId, processOrderId], (err, results) => {
       if (err) {
-        console.error('Error processorder price for reccuring:', err);
-        reject(err);
-      } else {
-        console.log(`Order package saved in transaction: processorder price for reccuring`);
-        resolve(results);
+        console.error('Error updating process order totals for recurring:', err);
+        return reject(err);
       }
+      resolve(results);
     });
   });
 };
@@ -1361,3 +1354,4 @@ exports.saveUserAddressIfNew = async (userId, buildingType, data) => {
   ]);
   return true;
 };
+

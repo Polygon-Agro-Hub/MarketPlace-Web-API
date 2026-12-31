@@ -185,8 +185,17 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           ORDER BY os.id DESC
           LIMIT 1
         ) AS packFee,
+        (
+          -- main + all add-ons for one delivery (shown next to the plan length)
+          SELECT os.allPackPrice
+          FROM ordersubcriptions os
+          WHERE os.orderId = o.id
+          ORDER BY os.id DESC
+          LIMIT 1
+        ) AS allPackPrice,
         po.discount AS orderDiscount,
         po.fulltotal AS fullTotal,
+        po.amount AS paidAmount,
         po.deliveryCharge AS deliveryCharge,
         po.curDlvrCharge AS curDlvrCharge,
         po.isCoupon AS isCoupon,
@@ -207,8 +216,17 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
           SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
           FROM orderpackage op
           INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-          WHERE op.orderId = po.id
+          WHERE op.orderId = po.id AND mp.useOfPack = 'Main'
         ) AS recurringPackageNames,
+        (
+          SELECT JSON_OBJECT(
+            'addonCount', COUNT(DISTINCT mp.displayName),
+            'addonFeeSum', SUM(mp.packageFee)
+          )
+          FROM orderpackage op
+          INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+          WHERE op.orderId = po.id AND mp.useOfPack <> 'Main'
+        ) AS addon,
         (SELECT mc.id FROM marcketplacecomplain mc
           WHERE mc.userId = o.userId
             AND mc.complain LIKE CONCAT('Complaint regarding Invoice No : ', po.invNo, '<br/>%')
@@ -323,15 +341,15 @@ const getRetailOrderHistoryDao = async (userId, filter, scheduleType = 'one-time
                 delivaryMethod: order.delivaryMethod || 'N/A',
                 scheduleType,
                 ordType: order.ordType || null,
-                // Plan length in weeks, and the price of the packs on this order
                 validityPeriod: order.validityPeriod != null ? Number(order.validityPeriod) : null,
                 packFee: order.packFee != null ? Number(order.packFee) : null,
+                allPackPrice: order.allPackPrice != null ? Number(order.allPackPrice) : null,
                 recurringTitle,
                 recurringPackageNames: order.recurringPackageNames || null,
+                addon : order.addon || { addonCount: 0, addonFeeSum: 0 },
                 selectedDays: order.selectedDays || null,
                 fullTotal: `Rs. ${fullTotal}`,
-                // Lets the web show the same total as the order details:
-                // delivered orders use curDlvrCharge instead of deliveryCharge
+                paidAmount: order.paidAmount != null ? parseFloat(order.paidAmount) : null,
                 deliveryCharge: order.deliveryCharge != null ? parseFloat(order.deliveryCharge) : null,
                 curDlvrCharge: order.curDlvrCharge != null ? parseFloat(order.curDlvrCharge) : null,
                 isFreeDeliveryCoupon:
@@ -390,7 +408,7 @@ const getRecurringOrderDetailsDao = (userId, processOrderId) =>
   FROM processorders ppo
   INNER JOIN orderpackage op ON op.orderId = ppo.id
   INNER JOIN marketplacepackages mp ON mp.id = op.packageId
-  WHERE ppo.orderId = o.id
+  WHERE ppo.orderId = o.id and mp.useOfPack = 'Main'
 ) AS packageNames
       FROM processorders po
       INNER JOIN orders o ON o.id = po.orderId
@@ -444,8 +462,10 @@ const getRecurringScheduledPreviousOrdersDao = (userId, sourceOrderId) =>
         o.delivaryMethod AS deliveryType,
         o.sheduleType AS scheduleType,
         CASE
-          WHEN LOWER(TRIM(po.status)) = 'Delivered'
-            THEN COALESCE(po.fulltotal, 0) + COALESCE(po.curDlvrCharge, 0)
+          WHEN LOWER(TRIM(po.status)) IN ('delivered', 'return', 'return received')
+            AND po.curDlvrCharge IS NOT NULL
+            AND NOT (COALESCE(po.isCoupon, 0) = 1 AND po.couponType = 'Free Delivery')
+            THEN COALESCE(po.fulltotal, 0) - COALESCE(po.deliveryCharge, 0) + po.curDlvrCharge
           ELSE po.fulltotal
         END AS fullTotal,
         po.invNo AS invoiceNo,
@@ -473,6 +493,61 @@ const getRecurringScheduledPreviousOrdersDao = (userId, sourceOrderId) =>
         resolve(orderRows || []);
       },
     );
+  });
+
+// Recurring order (Subscription or Regular): main packages + add-ons per delivery
+// (orderpackage rows of the first delivery). Add-on = packageFee x qty.
+// Main: Subscription = ordersubcriptions.packPrice, Regular = packageFee x qty.
+const getSubscriptionPackagesDao = (orderId) =>
+  new Promise((resolve, reject) => {
+    const sql = `
+      SELECT op.packageId, op.qty, mp.displayName, mp.useOfPack, mp.packageFee,
+             os.packPrice, o.ordType
+      FROM orders o
+      LEFT JOIN ordersubcriptions os ON os.orderId = o.id
+      INNER JOIN orderpackage op
+        ON op.orderId = (SELECT MIN(p.id) FROM processorders p WHERE p.orderId = o.id)
+      INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+      WHERE o.id = ?
+      ORDER BY (mp.useOfPack = 'Add-on'), op.id
+    `;
+
+    collectionofficer.query(sql, [orderId], (err, rows) => {
+      if (err) return reject(`Error fetching subscription packages: ${err}`);
+      if (!rows || !rows.length) return resolve({ packages: [], perDeliveryTotal: null });
+
+      const isAddon = (row) => row.useOfPack === 'Add-on';
+
+      const addons = rows.filter(isAddon).map((row) => {
+        const qty = parseInt(row.qty, 10) || 1;
+        return {
+          packageId: row.packageId,
+          name: row.displayName,
+          type: 'Add-on',
+          qty,
+          price: round2(toNum(row.packageFee) * qty),
+        };
+      });
+      const usePackPrice = rows[0].ordType === 'Subscription' && rows[0].packPrice !== null;
+      const mains = rows.filter((row) => !isAddon(row)).map((row, i) => {
+        const qty = parseInt(row.qty, 10) || 1;
+        return {
+          packageId: row.packageId,
+          name: row.displayName,
+          type: 'Main',
+          qty,
+          price: usePackPrice
+            ? (i === 0 ? round2(toNum(row.packPrice)) : 0)
+            : round2(toNum(row.packageFee) * qty),
+        };
+      });
+
+      const perDeliveryTotal = round2(
+        [...mains, ...addons].reduce((sum, p) => sum + p.price, 0)
+      );
+
+      resolve({ packages: [...mains, ...addons], perDeliveryTotal });
+    });
   });
 
 const getOrderComplaintDao = (userId, orderId) =>
@@ -971,7 +1046,7 @@ const getRetailOrderByIdDao = async (orderId, userId) => {
         (p.isCoupon = 1 AND p.couponType LIKE 'Free Delivery') AS isFreeDeliveryCoupon,
         p.invNo AS invoiceNo,
         u.buyerType,
-        COALESCE(c.fixDiscount, 0) AS couponDiscount,
+        COALESCE(p.couponValue, 0) AS couponDiscount,
         CASE
           WHEN o.delivaryMethod = 'PICKUP' THEN 'PICKUP'
           WHEN o.delivaryMethod = 'DELIVERY' THEN 'DELIVERY'
@@ -1097,7 +1172,8 @@ const getOrderPackageDetailsDao = async (orderId) => {
         op.packageId,
         op.qty AS packageQty,       -- quantity of this package in the order
         mp.displayName,
-        COALESCE(
+        mp.useOfPack,
+        IF(mp.useOfPack = 'Add-on', mp.packageFee, COALESCE(
                 (
                     SELECT os1.packPrice
                     FROM processorders p1
@@ -1108,7 +1184,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
                     LIMIT 1
                 ),
                 mp.packageFee
-            ) * op.qty AS productPrice,
+            )) * op.qty AS productPrice,
         pd.qty AS itemQty,
         pt.typeName
       FROM orderpackage op
@@ -1116,7 +1192,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
       JOIN packagedetails pd ON mp.id = pd.packageId
       JOIN producttypes pt ON pd.productTypeId = pt.id
       WHERE op.orderId = ?
-      ORDER BY op.id
+      ORDER BY (mp.useOfPack = 'Add-on'), op.id
     `;
 
     collectionofficer.query(sql, [orderId], (err, results) => {
@@ -1134,6 +1210,7 @@ const getOrderPackageDetailsDao = async (orderId) => {
           groupedPackages[key] = {
             packageId: row.packageId,
             displayName: row.displayName,
+            isAddon: row.useOfPack === 'Add-on',
             productPrice: parseFloat(row.productPrice || '0'),
             packageQty: parseInt(row.packageQty || '1'),
             products: []
@@ -1150,12 +1227,14 @@ const getOrderPackageDetailsDao = async (orderId) => {
       const packages = [];
 
       Object.values(groupedPackages).forEach(pack => {
+        const pricePerPackage = pack.productPrice / (pack.packageQty || 1);
         // Create separate entries based on packageQty
         for (let i = 0; i < pack.packageQty; i++) {
           packages.push({
             packageId: pack.packageId,
             displayName: pack.displayName,
-            productPrice: `Rs. ${pack.productPrice.toFixed(2)}`,
+            isAddon: pack.isAddon,
+            productPrice: `Rs. ${pricePerPackage.toFixed(2)}`,
             products: pack.products.map(p => ({
               typeName: p.typeName,
               qty: String(p.qty).padStart(2, '0'),
@@ -1266,7 +1345,8 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
             mp.displayName AS name,
             mp.packageFee AS unitPrice,
             op.qty AS quantity,
-            COALESCE(
+            -- Add-on: its own packageFee. Main: subscription packPrice, else packageFee
+            IF(mp.useOfPack = 'Add-on', mp.packageFee, COALESCE(
                 (
                     SELECT os1.packPrice
                     FROM processorders p1
@@ -1277,10 +1357,11 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
                     LIMIT 1
                 ),
                 mp.packageFee
-            ) * op.qty AS amount
+            )) * op.qty AS amount
           FROM orderpackage op
           JOIN marketplacepackages mp ON op.packageId = mp.id
           WHERE op.orderId = ?
+          ORDER BY (mp.useOfPack = 'Add-on'), op.id
           `;
 
       // unitPrice is always calculated per 1 kg (for weight units):
@@ -1368,12 +1449,11 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
           invoice.isCoupon &&
           (invoice.couponType === 'Free Delivery' || invoice.couponType === 'Free Delivary');
 
-        // Delivered orders show the charge recorded on delivery (curDlvrCharge).
-        // Free Delivery coupons and orders with no recorded charge keep deliveryCharge.
-        const isDelivered =
-          String(invoice.orderStatus || '').trim().toLowerCase() === 'delivered';
+        const usesCurrentChargeStatus = ['delivered', 'return', 'return received'].includes(
+          String(invoice.orderStatus || '').trim().toLowerCase()
+        );
         const useCurrentCharge =
-          isDelivered && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
+          usesCurrentChargeStatus && !isFreeDeliveryCoupon && invoice.curDlvrCharge != null;
 
         const deliveryFee = parseFloat(
           (useCurrentCharge ? invoice.curDlvrCharge : invoice.processDeliveryCharge) || 0
@@ -1386,7 +1466,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
         if (Array.isArray(familyPackItems)) {
           familyPackItems.forEach(item => {
             const qty = parseInt(item.quantity) || 1;
-            const unitPrice = parseFloat(item.amount) || 0;
+            const unitPrice = (parseFloat(item.amount) || 0) / qty;
 
             for (let i = 0; i < qty; i++) {
               processedFamilyPackItems.push({
@@ -1454,7 +1534,7 @@ const getRetailOrderInvoiceByOrderIdDao = async (processOrderId, userId) => {
 
         const invoiceData = {
           invoiceNumber: invoice.invoiceNumber || `INV-${new Date(invoice.invoiceDate).getFullYear()}-${String(processOrderId).padStart(3, '0')}`,
-           ordType: invoice.ordType || null,
+          ordType: invoice.ordType || null,
           invoiceDate: invoice.invoiceDate || 'N/A',
           scheduledDate: invoice.scheduledDate || 'N/A',
           deliveryMethod: formattedDeliveryMethod,
@@ -1670,6 +1750,30 @@ const DASH_RETAIL_SERVICE_FEE = 180;
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const toNum = (v) => parseFloat(v) || 0;
 
+const findSameDayConfirmedOrder = async (queryable, processOrderId, scheduleDate = null) => {
+  const [rows] = await queryable.query(
+    `
+    SELECT o2.ordType
+    FROM processorders po
+    INNER JOIN orders o ON o.id = po.orderId
+    INNER JOIN orders o2 ON o2.userId = o.userId
+    INNER JOIN processorders po2 ON po2.orderId = o2.id
+    WHERE po.id = ?
+      AND o.ordType = 'Regular'
+      AND LOWER(COALESCE(o.delivaryMethod, '')) <> 'pickup'
+      AND po2.id <> po.id
+      AND DATE(po2.sheduleDate) = DATE(COALESCE(?, po.sheduleDate))
+      AND po2.status = 'Ordered'
+      AND COALESCE(po2.isConfirmed, 0) = 1
+      AND o2.ordType = 'Subscription'
+    ORDER BY po2.id ASC
+    LIMIT 1
+    `,
+    [processOrderId, scheduleDate]
+  );
+  return rows.length ? rows[0].ordType || "Regular" : null;
+};
+
 const getOrderConfirmationDao = async (processOrderId, userId, buyerType, options = {}) => {
   if (!processOrderId || !userId) {
     throw new Error("Invalid processOrderId or userId");
@@ -1734,6 +1838,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
       op.qty AS packageQty,
       mp.displayName,
       mp.packageFee AS price,
+      mp.useOfPack,
       pt.typeName,
       pd.qty AS itemQty
     FROM orderpackage op
@@ -1741,7 +1846,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     LEFT JOIN packagedetails pd ON pd.packageId = mp.id
     LEFT JOIN producttypes pt ON pt.id = pd.productTypeId
     WHERE op.orderId = ?
-    ORDER BY op.id, pt.typeName
+    ORDER BY (mp.useOfPack = 'Add-on'), op.id, pt.typeName
     `,
     [processOrderId]
   );
@@ -1751,7 +1856,10 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     if (!groupedPackages.has(row.orderPackageId)) {
       groupedPackages.set(row.orderPackageId, {
         name: row.displayName,
-        price: round2(toNum(isSubscription ? order.subscriptionPackPrice : row.price)),
+        // Subscription: main = ordersubcriptions.packPrice, add-on = its packageFee
+        price: round2(toNum(
+          isSubscription && row.useOfPack !== "Add-on" ? order.subscriptionPackPrice : row.price
+        )),
         qty: parseInt(row.packageQty, 10) || 1,
         items: [],
       });
@@ -1816,9 +1924,14 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
   const packagesTotal = round2(packages.reduce((s, p) => s + p.price, 0));
   const alaCarteTotal = round2(additionalItems.reduce((s, i) => s + i.amount, 0));
   const couponDiscount = order.isCoupon && !isFreeDelivery ? round2(toNum(order.couponValue)) : 0;
-  const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(order.deliveryCharge));
+  const baseDeliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(order.deliveryCharge));
+  const sameDayOrderType =
+    !isSubscription && baseDeliveryFee > 0
+      ? await findSameDayConfirmedOrder(db, processOrderId, options.scheduleDate || null)
+      : null;
+  const deliveryFee = sameDayOrderType ? 0 : baseDeliveryFee;
 
-  // ✅ SERVICE FEE (Dash only)
+  // SERVICE FEE (Dash only)
   const isDashOrder = (order.orderApp || "").trim().toLowerCase() === "dash";
   const isWholesale = (buyerType || "").trim().toLowerCase() === "wholesale";
 
@@ -1827,8 +1940,7 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     serviceFee = isWholesale ? 0 : DASH_RETAIL_SERVICE_FEE; // Dash Retail = 180, Dash Wholesale = 0
   }
 
-  // ✅ Include serviceFee in currentSubtotal (Math fix)
-  const currentSubtotal = round2(packagesTotal + alaCarteTotal + deliveryFee + serviceFee);
+  const currentSubtotal = round2(packagesTotal + alaCarteTotal + baseDeliveryFee + serviceFee);
 
   const total = Math.max(
     round2(packagesTotal + alaCarteTotal - itemDiscountTotal - couponDiscount + deliveryFee + serviceFee),
@@ -1931,6 +2043,10 @@ const getOrderConfirmationDao = async (processOrderId, userId, buyerType, option
     ...(discount > 0 && { discount }),
     ...(couponDiscount > 0 && { couponDiscount }),
     ...(!isPickup && { deliveryFee }),
+    ...(sameDayOrderType && {
+      deliveryFeeWaived: baseDeliveryFee,
+      freeDeliveryOrderType: sameDayOrderType === "Subscription" ? "subscription" : "regular",
+    }),
     ...(isDashOrder && { serviceFee }),
     ...(isFreeDelivery && { couponApplied: true }),
     total,
@@ -2096,6 +2212,8 @@ const loadSubscriptionDelivery = async (queryable, { orderId, sheduleDate, userI
   const [subs] = await queryable.query(
     `
       SELECT os.id, os.packPrice, os.allSheduleDates,
+             -- one delivery = main + add-ons (allPackPrice)
+             COALESCE(os.allPackPrice, 0) AS deliveryPrice,
              DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS lastSheduleDate,
              o.ordType
       FROM ordersubcriptions os
@@ -2165,9 +2283,6 @@ const insertSubscriptionDeliveryProcessOrder = async (
 
   if (!isSubscription) {
     try {
-      // Later recurring delivery (confirm or cancel): not paid yet -> isPaid / amount /
-      // creditPaid / moneyPaid = 0, no coupon (the 1st order's coupon doesn't apply here).
-      // total / fullTotal / discount are calculated next (same as confirm).
       const [result] = await conn.query(
         `
           INSERT INTO processorders (
@@ -2242,11 +2357,6 @@ const getPopupOrderType = (ordType, sheduleType) => {
   return "One Time";
 };
 
-const isFirstProcessOrderOfOrder = async (conn, orderId, processOrderId) => {
-
-  const [rows] = await conn.query("SELECT MIN(id) AS firstId FROM processorders WHERE orderId = ?", [orderId]);
-  return Number(rows[0]?.firstId) === Number(processOrderId);
-};
 
 const getPendingConfirmationOrderDao = async (
   userId,
@@ -2512,7 +2622,12 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
 
   const isPickup = String(row.delivaryMethod || "").toLowerCase() === "pickup";
   const isFreeDelivery = !!row.isCoupon && /free\s*deliv/i.test(row.couponType || "");
-  const deliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
+  const baseDeliveryFee = isPickup || isFreeDelivery ? 0 : round2(toNum(row.deliveryCharge));
+  const waiveDelivery =
+    baseDeliveryFee > 0 &&
+    row.ordType !== "Subscription" &&
+    !!(await findSameDayConfirmedOrder(conn, processOrderId));
+  const deliveryFee = waiveDelivery ? 0 : baseDeliveryFee;
   const couponDiscount = row.isCoupon && !isFreeDelivery ? round2(toNum(row.couponValue)) : 0;
 
   // Dash retail orders carry a service fee that must stay in the stored total
@@ -2535,11 +2650,24 @@ const saveUpdatedOrderPrices = async (conn, processOrderId, row) => {
   const fullTotal = Math.max(round2(total - discount), 0);
 
   await conn.query(
-    `UPDATE processorders SET total = ?, fullTotal = ?, discount = ? WHERE id = ?`,
+    `UPDATE processorders SET total = ?, fullTotal = ?, discount = ?${waiveDelivery ? ", deliveryCharge = 0" : ""} WHERE id = ?`,
     [total, fullTotal, discount, processOrderId]
   );
 
   return { total, fullTotal, discount };
+};
+
+const reduceRecurringRemainCount = async (conn, row) => {
+  if (row.ordType !== "Regular") return;
+  await conn.query(
+    `UPDATE ordersubcriptions os
+     JOIN orders o ON o.id = os.orderId
+     SET os.remainOrdCount = GREATEST(COALESCE(os.remainOrdCount, 0) - 1, 0)
+     WHERE os.orderId = ?
+       AND o.ordType = 'Regular'
+       AND o.sheduleType <> 'One Time'`,
+    [row.orderId]
+  );
 };
 
 const confirmWithoutGatewayDao = async ({ processOrderId, userId, summary }) => {
@@ -2571,6 +2699,8 @@ const confirmWithoutGatewayDao = async ({ processOrderId, userId, summary }) => 
       moneyPaid: toNum(row.moneyPaid),
       transactionId: null,
     });
+
+    await reduceRecurringRemainCount(conn, row);
 
     return { confirmed: true };
   });
@@ -2613,6 +2743,8 @@ const confirmAfterCardPaymentDao = async ({ processOrderId, creditApplied = 0, a
       transactionId,
     });
 
+    await reduceRecurringRemainCount(conn, row);
+
     return { confirmed: true };
   });
 };
@@ -2644,13 +2776,12 @@ const confirmSubscriptionDeliveryDao = async ({ processOrderId, userId }) => {
       [qrCodeUrl, processOrderId]
     );
 
-    const countThisDelivery = !(await isFirstProcessOrderOfOrder(conn, row.orderId, processOrderId));
     await conn.query(
       `UPDATE ordersubcriptions
-       SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - ?, 0),
-           usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+       SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0),
+           usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(allPackPrice, 0), 0)
        WHERE id = ?`,
-      [countThisDelivery ? 1 : 0, subscription.id]
+      [subscription.id]
     );
 
     console.log("[Order Confirmation] Subscription delivery confirmed:", {
@@ -2677,6 +2808,7 @@ const getSubscriptionDeliveryConfirmationDao = async ({ orderId, sheduleDate, us
 
   const data = await getOrderConfirmationDao(template.id, userId, buyerType, {
     asNewDelivery: !isSubscription,
+    scheduleDate: sheduleDate,
   });
   if (!data) return null;
 
@@ -2714,7 +2846,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
     const { processOrderId, invNo } = await insertSubscriptionDeliveryProcessOrder(conn, {
       orderId,
       paymentMethod: template.paymentMethod,
-      packPrice: subscription.packPrice,
+      packPrice: subscription.deliveryPrice, // main + add-ons for one delivery
       sheduleDate,
       confirmed,
       isSubscription,
@@ -2754,13 +2886,14 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
         deliveryCharge: template.deliveryCharge,
       });
 
-      // Confirm / cancel -> remainOrdCount - 1 (no prepaid balance on Regular orders)
-      await conn.query(
-        `UPDATE ordersubcriptions
-         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
-         WHERE id = ?`,
-        [subscription.id]
-      );
+      if (!confirmed) {
+        await conn.query(
+          `UPDATE ordersubcriptions
+           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+           WHERE id = ?`,
+          [subscription.id]
+        );
+      }
 
       console.log("[Order Confirmation] Regular recurring delivery created:", {
         orderId,
@@ -2781,7 +2914,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
       confirmed
         ? `UPDATE ordersubcriptions
            SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0),
-               usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(packPrice, 0), 0)
+               usedallocated  = GREATEST(COALESCE(usedallocated, 0) - COALESCE(allPackPrice, 0), 0)
            WHERE id = ?`
         : `UPDATE ordersubcriptions
            SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
@@ -2790,7 +2923,7 @@ const saveSubscriptionDeliveryDao = async ({ orderId, sheduleDate, userId, confi
     );
 
     if (!confirmed) {
-      await insertCancelTransaction(conn, processOrderId, subscription.packPrice);
+      await insertCancelTransaction(conn, processOrderId, subscription.deliveryPrice);
     }
 
     console.log("[Order Confirmation] Subscription delivery saved:", {
@@ -2897,14 +3030,13 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
       if (Number(po.isPaid) === 1) {
         await insertCancelTransaction(conn, processOrderId, po.amount);
       }
-      if (!(await isFirstProcessOrderOfOrder(conn, po.orderId, processOrderId))) {
-        await conn.query(
-          `UPDATE ordersubcriptions
-           SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
-           WHERE orderId = ?`,
-          [po.orderId]
-        );
-      }
+
+      await conn.query(
+        `UPDATE ordersubcriptions
+         SET remainOrdCount = GREATEST(COALESCE(remainOrdCount, 0) - 1, 0)
+         WHERE orderId = ?`,
+        [po.orderId]
+      );
 
       await conn.commit();
 
@@ -2926,6 +3058,8 @@ const cancelOrderConfirmationDao = async ({ processOrderId, userId }) => {
     }
 
     await conn.query(`UPDATE processorders SET status = 'Cancelled' WHERE id = ?`, [processOrderId]);
+
+    await reduceRecurringRemainCount(conn, po);
 
     if (Number(po.isPaid) === 1) {
       await insertCancelTransaction(conn, processOrderId, creditRefund);
@@ -3003,7 +3137,7 @@ const getPauseSummaryDao = async (orderId) => {
   const nextOrderDate = pausedUntilEnd
     ? null
     : getUpcomingDates(sub.allSheduleDates, sub.lastSheduleDate, 3)
-        .find((d) => !pausedSet.has(d)) || null;
+      .find((d) => !pausedSet.has(d)) || null;
 
   return { nextOrderDate, pausedUntilEnd };
 };
@@ -3120,7 +3254,7 @@ const cancelSubscriptionByOrderId = ({ orderId, userId, cancelFee }) =>
 
     await conn.query(
       `INSERT INTO subcriptiontransaction (mainOrderId, note, amount) VALUES (?, ?, ?)`,
-      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount ]
+      [orderId, SUBSCRIPTION_CANCEL_NOTE, transactionAmount]
     );
 
     await conn.query(
@@ -3139,6 +3273,7 @@ module.exports = {
   getRetailOrderHistoryDao,
   getRecurringOrderDetailsDao,
   getRecurringScheduledPreviousOrdersDao,
+  getSubscriptionPackagesDao,
   getRetailOrderInvoiceByOrderIdDao,
   getOrderPackageDetailsDao, // Include the existing function
   getOrderAdditionalItemsDao,
@@ -3161,9 +3296,9 @@ module.exports = {
   getAvailablePromosDao,
   getUserUsedCouponIdsDao,
   getPausableDatesDao,
-   pauseSubscriptionDao,
-   hasPausedDates,
-   cancelSubscriptionByOrderId,
+  pauseSubscriptionDao,
+  hasPausedDates,
+  cancelSubscriptionByOrderId,
   pauseSubscriptionDao,
   getPauseSummaryDao
 };

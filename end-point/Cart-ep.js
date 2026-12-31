@@ -777,7 +777,7 @@ exports.createOrder = (req, res) => {
               connection, orderId, processOrderResults[0].insertId, cartItems
             ).then(() =>
               isRecurring
-                ? CartDao.createOrderSubscriptionWithTransaction(connection, { orderId, scheduleDates })
+                ? CartDao.createOrderSubscriptionWithTransaction(connection, { orderId, scheduleDates, earliestPossibleDate })
                 : null
             );
           })
