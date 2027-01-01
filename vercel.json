@@ -1,2 +1,16 @@
 
-{ "version": 2, "rewrites": [{ "source": "/(.*)", "destination": "/api" }] }
+{ 
+    "version": 2, 
+    "rewrites": [{ "source": "/(.*)", "destination": "/api" }] ,
+    "functions": {
+        "api/index.js": {
+            "maxDuration": 60
+        }
+    },
+    "crons": [
+        {
+            "path": "/corn/order-confirmation-sms",
+            "schedule": "30 02 * * *"
+        }
+    ]
+}

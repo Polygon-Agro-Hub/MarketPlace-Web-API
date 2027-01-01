@@ -1,4 +1,3 @@
-// marketplaceusers is read/written through the collectionofficer pool (see user-dao.js)
 const { collectionofficer: marketPlace } = require("../startup/database");
 
 const getConn = () =>
@@ -9,89 +8,128 @@ const begin = (c) => new Promise((res, rej) => c.beginTransaction((e) => (e ? re
 const commit = (c) => new Promise((res, rej) => c.commit((e) => (e ? rej(e) : res())));
 const rollback = (c) => new Promise((res) => c.rollback(() => res()));
 
-const withTx = async (fn) => {
+const withConn = async (fn) => {
   const conn = await getConn();
   try {
-    await begin(conn);
-    const out = await fn(conn);
-    await commit(conn);
-    return out;
-  } catch (err) {
-    await rollback(conn);
-    throw err;
+    return await fn(conn);
   } finally {
     conn.release();
   }
 };
+
+const withTx = (fn) =>
+  withConn(async (conn) => {
+    try {
+      await begin(conn);
+      const out = await fn(conn);
+      await commit(conn);
+      return out;
+    } catch (err) {
+      await rollback(conn);
+      throw err;
+    }
+  });
 
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 const codedError = (code, message) => Object.assign(new Error(message), { code });
 
-exports.getBalance = async (userId) => {
-  const conn = await getConn();
-  try {
-    const [row] = await q(conn, "SELECT creditBalance FROM marketplaceusers WHERE id = ?", [userId]);
+exports.getBalance = (userId) =>
+  withConn(async (c) => {
+    const [row] = await q(c, "SELECT creditBalance FROM marketplaceusers WHERE id = ?", [userId]);
     return row ? Number(row.creditBalance) || 0 : 0;
-  } finally {
-    conn.release();
-  }
-};
+  });
 
-exports.getTransactions = async (userId, limit = 20) => {
-  const conn = await getConn();
-  try {
-    return await q(
-      conn,
+exports.getTransactions = (userId, limit = 20) =>
+  withConn((c) =>
+    q(
+      c,
       `SELECT id, reference, type, status, amount, balanceBefore, balanceAfter, createdAt
          FROM wallettransaction WHERE userId = ? ORDER BY id DESC LIMIT ?`,
       [userId, limit]
+    )
+  );
+
+exports.getSubscriptionAllocations = (userId) =>
+  withConn(async (c) => {
+    const rows = await q(
+      c,
+      `SELECT os.id AS subscriptionId,
+              os.orderId,
+              COALESCE(os.grpStatus, 'Active') AS status,
+              COALESCE(os.usedallocated, 0) AS remainingAmount,
+              DATE_FORMAT(os.lastSheduleDate, '%Y-%m-%d') AS endsOn,
+              (SELECT DATE_FORMAT(MAX(pod.pauseDate), '%Y-%m-%d')
+                 FROM orderpauseddates pod WHERE pod.orderId = os.orderId) AS pausedUntil,
+              (SELECT GROUP_CONCAT(DISTINCT mp.displayName ORDER BY mp.displayName SEPARATOR ', ')
+                 FROM processorders po
+                 INNER JOIN orderpackage op ON op.orderId = po.id
+                 INNER JOIN marketplacepackages mp ON mp.id = op.packageId
+                WHERE po.orderId = o.id) AS packageName,
+              o.createdAt
+         FROM ordersubcriptions os
+         INNER JOIN orders o ON o.id = os.orderId
+        WHERE o.userId = ?
+          AND COALESCE(os.grpStatus, 'Active') IN ('Active', 'Paused')
+        ORDER BY o.createdAt DESC, os.id DESC`,
+      [userId]
     );
-  } finally {
-    conn.release();
-  }
-};
 
-exports.getByReference = async (reference) => {
-  const conn = await getConn();
-  try {
-    const [row] = await q(conn, "SELECT * FROM wallettransaction WHERE reference = ? LIMIT 1", [reference]);
-    return row || null;
-  } finally {
-    conn.release();
-  }
-};
+    const subscriptions = rows.map((r) => ({
+      subscriptionId: r.subscriptionId,
+      orderId: r.orderId,
+      packageName: r.packageName || "Subscription Package",
+      status: r.status,
+      remainingAmount: round2(r.remainingAmount),
+      endsOn: r.endsOn,
+      pausedUntil: r.status === "Paused" ? r.pausedUntil : null,
+      createdAt: r.createdAt,
+    }));
 
-exports.createPendingClear = async ({ userId, reference, checkoutId, amount }) => {
-  const conn = await getConn();
-  try {
-    await q(
-      conn,
+    return {
+      totalAllocated: round2(subscriptions.reduce((sum, s) => sum + s.remainingAmount, 0)),
+      count: subscriptions.length,
+      subscriptions,
+    };
+  });
+
+exports.getByReference = (reference) =>
+  withConn(async (c) => {
+    const rows = await q(
+      c,
+      "SELECT * FROM wallettransaction WHERE reference IN (?, ?) ORDER BY id",
+      [reference, `${reference}_R`]
+    );
+    if (!rows.length) return null;
+    return {
+      ...rows[0],
+      amount: round2(rows.reduce((sum, r) => sum + Number(r.amount), 0)),
+      balanceAfter: rows[rows.length - 1].balanceAfter,
+    };
+  });
+
+exports.createPending = ({ userId, reference, checkoutId, type, amount }) =>
+  withConn((c) =>
+    q(
+      c,
       `INSERT INTO wallettransaction (userId, reference, checkoutId, type, status, amount)
-       VALUES (?, ?, ?, 'CLEAR_NEGATIVE', 'PENDING', ?)`,
-      [userId, reference, checkoutId || null, amount]
-    );
-  } finally {
-    conn.release();
-  }
-};
+       VALUES (?, ?, ?, ?, 'PENDING', ?)`,
+      [userId, reference, checkoutId || null, type, amount]
+    )
+  );
 
-exports.markStatus = async (reference, status) => {
-  const conn = await getConn();
-  try {
-    await q(
-      conn,
-      "UPDATE wallettransaction SET status = ? WHERE reference = ? AND status = 'PENDING'",
-      [status, reference]
-    );
-  } finally {
-    conn.release();
-  }
-};
+exports.setCheckoutId = (reference, checkoutId) =>
+  withConn((c) =>
+    q(c, "UPDATE wallettransaction SET checkoutId = ? WHERE reference = ?", [checkoutId, reference])
+  );
+
+exports.markStatus = (reference, status) =>
+  withConn((c) =>
+    q(c, "UPDATE wallettransaction SET status = ? WHERE reference = ? AND status = 'PENDING'", [status, reference])
+  );
 
 /**
- * Idempotent: safe to call from the webhook AND the order-status fallback.
- * Locks the ledger row + user row, credits the PAID amount to creditBalance
- * and marks the ledger row SUCCEEDED, all in one transaction.
+ * Idempotent (webhook + status fallback). The split is decided HERE, using the
+ * locked balance: first pay off what is owed, the rest is a recharge.
  */
 exports.settleClear = ({ reference, userId, paymentId, paidAmount }) =>
   withTx(async (conn) => {
@@ -99,27 +137,43 @@ exports.settleClear = ({ reference, userId, paymentId, paidAmount }) =>
     if (!tx) throw codedError("NOT_FOUND", `No wallet transaction for ${reference}`);
     if (String(tx.userId) !== String(userId)) throw codedError("USER_MISMATCH", "Wallet payment user mismatch");
 
-    if (tx.status === "SUCCEEDED") {
-      return { newBalance: Number(tx.balanceAfter), alreadySettled: true };
-    }
-    if (Math.abs(Number(tx.amount) - Number(paidAmount)) > 0.01) {
+    const [user] = await q(conn, "SELECT creditBalance FROM marketplaceusers WHERE id = ? FOR UPDATE", [userId]);
+    if (!user) throw codedError("NOT_FOUND", "User not found");
+    const before = Number(user.creditBalance) || 0;
+
+    // Already processed: don't add the money twice
+    if (tx.status === "SUCCEEDED") return { newBalance: before, alreadySettled: true };
+
+    const paid = Number(tx.amount);
+    if (Math.abs(paid - Number(paidAmount)) > 0.01) {
       throw codedError("AMOUNT_MISMATCH", `Expected ${tx.amount}, gateway reported ${paidAmount}`);
     }
 
-    const [user] = await q(conn, "SELECT creditBalance FROM marketplaceusers WHERE id = ? FOR UPDATE", [userId]);
-    if (!user) throw codedError("NOT_FOUND", "User not found");
+    const clear = round2(Math.min(paid, Math.max(0, -before)));
+    const recharge = round2(paid - clear);
+    const after = round2(before + paid);
 
-    const before = Number(user.creditBalance) || 0;
-    const after = round2(before + Number(tx.amount));
-
-    await q(conn, "UPDATE marketplaceusers SET creditBalance = ? WHERE id = ?", [after, userId]);
+    // Row 1: the existing pending row
+    const firstType = clear > 0 ? "CLEAR_NEGATIVE" : "RECHARGE_BALANCE";
+    const firstAmount = clear > 0 ? clear : recharge;
     await q(
       conn,
-      `UPDATE wallettransaction
-          SET status = 'SUCCEEDED', transactionId = ?, balanceBefore = ?, balanceAfter = ?
-        WHERE id = ?`,
-      [paymentId || null, before, after, tx.id]
-    );111
+      `UPDATE wallettransaction SET type = ?, amount = ?, status = 'SUCCEEDED',
+              transactionId = ?, balanceBefore = ?, balanceAfter = ? WHERE id = ?`,
+      [firstType, firstAmount, paymentId || null, before, round2(before + firstAmount), tx.id]
+    );
 
+    // Row 2: only when the payment clears the debt AND tops up
+    if (clear > 0 && recharge > 0) {
+      await q(
+        conn,
+        `INSERT INTO wallettransaction
+           (userId, reference, type, status, amount, balanceBefore, balanceAfter)
+         VALUES (?, ?, 'RECHARGE_BALANCE', 'SUCCEEDED', ?, ?, ?)`,
+        [userId, `${reference}_R`, recharge, round2(before + clear), after]
+      );
+    }
+
+    await q(conn, "UPDATE marketplaceusers SET creditBalance = ? WHERE id = ?", [after, userId]);
     return { newBalance: after, alreadySettled: false };
   });

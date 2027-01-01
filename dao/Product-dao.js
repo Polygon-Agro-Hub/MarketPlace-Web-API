@@ -121,8 +121,9 @@ exports.getAllSlidesDao = () => {
 exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
   return new Promise((resolve, reject) => {
     let sql = `
-      SELECT 
+      SELECT
         m.id,
+        m.isEnable,
         m.displayName,
         m.normalPrice,
         m.discountedPrice,
@@ -148,7 +149,6 @@ exports.getProductsByCategoryDaoWholesale = (category, search, userId) => {
       LEFT JOIN cart ct ON ct.userId = ?
       LEFT JOIN cartadditionalitems ca ON ca.cartId = ct.id AND ca.productId = m.id
       WHERE m.category = 'Wholesale'
-        AND m.isEnable = 1
     `;
 
     // userId param must come first — it's used in the LEFT JOIN above
@@ -222,8 +222,9 @@ exports.getAllProductDao = (search) => {
         mp.quarterlyPrice, mp.halfYearPrice, mp.annualPrice
       FROM marketplacepackages mp
       LEFT JOIN definepackage dp ON mp.id = dp.packageId
-      WHERE mp.status = 'Enabled' 
+      WHERE mp.status = 'Enabled'
       AND mp.isValid = 1 AND dp.id IS NOT NULL
+      AND mp.useOfPack = 'Main'
     `;
 
     const params = [];
@@ -657,6 +658,7 @@ exports.getCartPackagesDao = (cartId) => {
         mp.packageFee as price,
         mp.status,
         mp.isValid,
+        mp.useOfPack,
         mp.packageType,
         mp.endDate,
         DATE_FORMAT(DATE_SUB(mp.endDate, INTERVAL 2 DAY), '%e %M %Y') as lastDeliveryDate
@@ -721,6 +723,7 @@ exports.getCartPackagesDao = (cartId, earliestScheduleDate = null) => {
         mp.packageFee as price,
         mp.status,
         mp.isValid,
+        mp.useOfPack,
         mp.packageType,
         mp.endDate,
         DATE_FORMAT(DATE_SUB(mp.endDate, INTERVAL 2 DAY), '%e %M %Y') as lastDeliveryDate,
@@ -1483,6 +1486,27 @@ exports.getPackageDetailsDao = (packageId) => {
   });
 };
 
+exports.hasConfirmedOrderOnDateDao = (userId, date) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      SELECT 1
+      FROM processorders po
+      JOIN orders o ON o.id = po.orderId
+      WHERE o.userId = ?
+        AND o.ordType = 'Subscription'
+        AND po.status = 'Ordered'
+        AND po.isConfirmed = 1
+        AND po.sheduleDate >= ?
+        AND po.sheduleDate < DATE_ADD(?, INTERVAL 1 DAY)
+      LIMIT 1
+    `;
+
+    collectionofficer.query(sql, [userId, date, date], (err, rows) => {
+      if (err) return reject(err);
+      resolve(rows.length > 0);
+    });
+  });
+};
 
 // Returns disabled / invalid packages and disabled products currently in the cart
 exports.getCartDisabledItemsDao = async (cartId) => {
@@ -1508,4 +1532,74 @@ exports.getCartDisabledItemsDao = async (cartId) => {
   ]);
 
   return { packages, products };
+};
+
+// All add-ons linked to the given main packages, with cart quantity and savings
+exports.getCartAddonsDao = (cartId, mainIds) => {
+  return new Promise((resolve, reject) => {
+    if (!mainIds.length) return resolve([]);
+
+    const sql = `
+      SELECT DISTINCT
+        pa.mainId,
+        mp.id AS packageId,
+        mp.displayName AS packageName,
+        mp.image,
+        mp.description,
+        mp.packageFee AS price,
+        mp.status,
+        mp.isValid,
+        COALESCE(cq.qty, 0) AS cartQty,
+        (
+          SELECT SUM((mi.discountedPrice - mi.pkgBasePrice) * dpi.qty)
+          FROM definepackageitems dpi
+          JOIN marketplaceitems mi ON mi.id = dpi.productId
+          WHERE dpi.definePackageId = (
+            SELECT dp.id
+            FROM definepackage dp
+            WHERE dp.packageId = mp.id
+            ORDER BY dp.createdAt DESC, dp.id DESC
+            LIMIT 1
+          )
+        ) AS savings
+      FROM packageaddon pa
+      JOIN marketplacepackages mp
+        ON mp.id = pa.subId AND mp.useOfPack = 'Add-on'
+      LEFT JOIN (
+        SELECT packageId, SUM(qty) AS qty
+        FROM cartpackage
+        WHERE cartId = ?
+        GROUP BY packageId
+      ) cq ON cq.packageId = mp.id
+      WHERE pa.mainId IN (?)
+        AND (cq.qty > 0 OR (mp.status = 'Enabled' AND mp.isValid = 1))
+      ORDER BY pa.mainId, mp.displayName
+    `;
+
+    collectionofficer.query(sql, [cartId, mainIds], (err, results) => {
+      if (err) return reject(err);
+      resolve(results);
+    });
+  });
+};
+
+// Delete add-ons whose main package is no longer in the cart
+exports.removeOrphanAddonsDao = (cartId) => {
+  return new Promise((resolve, reject) => {
+    const sql = `
+      DELETE cp FROM cartpackage cp
+      JOIN marketplacepackages mp
+        ON mp.id = cp.packageId AND mp.useOfPack = 'Add-on'
+      LEFT JOIN (
+        packageaddon pa
+        JOIN cartpackage main ON main.packageId = pa.mainId
+      ) ON pa.subId = cp.packageId AND main.cartId = cp.cartId
+      WHERE cp.cartId = ? AND main.id IS NULL
+    `;
+
+    collectionofficer.query(sql, [cartId], (err, results) => {
+      if (err) return reject(err);
+      resolve(results);
+    });
+  });
 };

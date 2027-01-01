@@ -4,6 +4,7 @@ const ValidateSchema = require("../validations/order-validation");
 const paymentGatewayFactory = require("../services/payment/payment.factory");
 const PGdao = require("../dao/Paymentgateway-dao");
 const { getLocalDateString, formatDay } = require("../utils/coupon-date");
+const { assertCouponsUsableDao } = require("../utils/coupon-rules");
 
 exports.getRetailCart = async (req, res) => {
   const fullUrl = `${req.protocol}://${req.get("host")}${req.originalUrl}`;
@@ -93,6 +94,10 @@ exports.getRecurringOrderDetails = async (req, res) => {
     );
 
     const pauseSummary = await RetailOrderDao.getPauseSummaryDao(result.header.orderId);
+    const subscriptionPackages =
+      result.header.ordType === 'Subscription'
+        ? await RetailOrderDao.getSubscriptionPackagesDao(result.sourceOrderId)
+        : { packages: [], perDeliveryTotal: null };
 
     return res.status(200).json({
       status: true,
@@ -101,6 +106,7 @@ exports.getRecurringOrderDetails = async (req, res) => {
         ...result.header,
         hasPausedDates: pausedFlag,
         ...pauseSummary,
+        ...subscriptionPackages,
       },
       orders: previousOrders,
     });
@@ -424,121 +430,29 @@ const BUSINESS_TZ = "Asia/Colombo";
 exports.checkCouponAvalability = async (req, res) => {
   try {
     const { userId } = req.user;
-    const { coupon, deliveryMethod } =
+    const { coupons, deliveryMethod } =
       await ValidateSchema.couponValidationSchema.validateAsync(req.body);
-
-    let discount = 0;
-
-    const formatPrice = (price) =>
-      parseFloat(price).toLocaleString('en-US', {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: 2
-      });
-
-    const formatPriceLimit = (price) =>
-      Number(price).toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2
-      });
-
-    const fail = (status, message, extra = {}) =>
-      res.status(status).json({ status: false, message, discount, ...extra });
-
-    const couponData = await RetailOrderDao.getCouponDetailsDao(coupon);
-
-    if (!couponData) return fail(404, "Coupon not found.");
-
-    if (couponData.status === 'Disabled') {
-      return fail(400, "This coupon isn't available right now.");
-    }
-
-    const isFreeDeliveryCoupon =
-      couponData.type === 'Free Delivery' || couponData.type === 'Free Delivary';
-
-    if (isFreeDeliveryCoupon && String(deliveryMethod || '').toLowerCase() === 'pickup') {
-      return fail(400, "Delivery-free coupons cannot be applied to In-store Pickup orders.");
-    }
-
-    const today = getLocalDateString(BUSINESS_TZ);
-    if (couponData.startDay && today < couponData.startDay) {
-      return fail(400, `This coupon will be valid from ${formatDay(couponData.startDay)}`);
-    }
-    if (couponData.endDay && today > couponData.endDay) {
-      return fail(400, `This coupon has expired on ${formatDay(couponData.endDay)}`);
-    }
 
     const cartPackage = await athDao.getCartPackageInfoDao(userId);
     const items = await athDao.getCartAdditionalInfoDao(userId);
+    const packageTotal = parseFloat(cartPackage.price) || 0;
+    const cartTotal = packageTotal + (parseFloat(items.price) || 0);
 
-    const packagePrice = parseFloat(cartPackage.price) || 0;
-    const packageCount = Number(cartPackage.count) || 0;
-    const itemsPrice = parseFloat(items.price) || 0;
-    const cartTotal = packagePrice + itemsPrice;
-
-    const isPackageOnly = couponData.applicatedTo === 'Package Only';
-    if (isPackageOnly && packageCount <= 0) {
-      return fail(400, "Valid only for orders containing at least one package.");
-    }
-    const applicableAmount = isPackageOnly ? packagePrice : cartTotal;
-
-    const usage = await RetailOrderDao.getCouponUsageDao(couponData.id, userId);
-
-    if (couponData.category === 'Promos') {
-      if (usage.userUsed > 0) return fail(400, "You have already used this promo coupon.");
-    } else if (couponData.category === 'Vouchers') {
-      if ((Number(couponData.usedCount) || 0) >= (Number(couponData.allowCount) || 0)) {
-        return fail(400, "The coupon has already reached its maximum number of uses.");
-      }
-      if (usage.userUsed > 0) return fail(400, "You have already redeemed this voucher.");
-    } else if (couponData.category === 'Giveaway') {
-      if (usage.userUsed > 0) {
-        return fail(400, "You have already used this voucher.");
-      }
-      if ((Number(couponData.usedCount) || 0) > 0) {
-        return fail(400, "The coupon has already reached its maximum number of uses.");
-      }
-    }
-
-    const isPercentage = couponData.type === 'Percentage';
-    const isFixedAmount = couponData.type === 'Fixed Amount';
-
-    if (!isPercentage && !isFixedAmount && !isFreeDeliveryCoupon) {
-      return fail(400, "Invalid coupon type.");
-    }
-
-    if (Number(couponData.checkLimit) === 1 && cartTotal < Number(couponData.priceLimit)) {
-      return fail(
-        400,
-        `This coupon is valid for minimum purchase of Rs. ${formatPriceLimit(couponData.priceLimit)}`
-      );
-    }
-
-    if (isPercentage) {
-      discount = applicableAmount * (Number(couponData.percentage) || 0) / 100;
-    } else if (isFixedAmount) {
-      const fixDiscount = Number(couponData.fixDiscount) || 0;
-      if (fixDiscount >= applicableAmount) {
-        return fail(
-          400,
-          isPackageOnly
-            ? "Package total must be greater than the voucher value."
-            : "Order total must be greater than the Promo Coupon or Voucher value.",
-          { discount: 0 }
-        );
-      }
-      discount = fixDiscount;
-    }
-
-    return res.status(200).json({
-      status: true,
-      message: "Coupon is valid.",
-      discount: formatPrice(discount),
-      type: couponData.type,
-      percentage: isPercentage ? Number(couponData.percentage) || 0 : null,
+    const result = await assertCouponsUsableDao({
+      couponCodes: coupons,
+      userId,
+      deliveryMethod,
+      hasPackages: Number(cartPackage.count) > 0,
+      cartTotals: { packageTotal, cartTotal },
     });
+
+    return res.status(200).json({ status: true, message: "Coupon is valid.", ...result });
   } catch (err) {
+    if (err.isCouponError || err.isJoi) {
+      return res.status(400).json({ status: false, message: err.message });
+    }
     console.error("Error checking coupon availability:", err);
-    return res.status(500).json({ status: false, message: "Invalid coupon code" });
+    return res.status(500).json({ status: false, message: "Could not check the coupon." });
   }
 };
 exports.getSavedAddresses = async (req, res) => {

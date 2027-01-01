@@ -64,6 +64,7 @@ const baseSubscriptionSchema = {
   address: addressSchema.required(),
   pricePerDelivery: Joi.number().positive().required(),
   grandTotal: Joi.number().positive().required(),
+  addonPackageIds: Joi.array().items(Joi.number().integer().positive()).unique().max(20).default([]),
   isCreditApplied: Joi.boolean().default(false),
   creditPaid: Joi.number().min(0).default(0),
   moneyPaid: Joi.number().min(0).default(0),
